@@ -540,6 +540,14 @@ namespace Aot3RuInstaller
             return list;
         }
 
+        private static void ClearReadOnly(string path)
+        {
+            if (!File.Exists(path)) return;
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+        }
+
         private static void WriteArcAtomic(string targetPath, List<ArcEntry> entries)
         {
             string tmpPath = targetPath + ".ru_tmp";
@@ -587,6 +595,7 @@ namespace Aot3RuInstaller
                     }
                 }
 
+                ClearReadOnly(targetPath);
                 if (File.Exists(targetPath)) File.Delete(targetPath);
                 File.Move(tmpPath, targetPath);
             }
@@ -850,12 +859,16 @@ namespace Aot3RuInstaller
 
             if (reportProgress != null) reportProgress(20);
             if (log != null) log("Восстановление оригинального data1.arc...");
+            ClearReadOnly(data1Path);
             File.Copy(bak1Path, data1Path, true);
 
             if (reportProgress != null) reportProgress(70);
             if (log != null) log("Восстановление оригинального data4.arc...");
+            ClearReadOnly(data4Path);
             File.Copy(bak4Path, data4Path, true);
 
+            ClearReadOnly(bak1Path);
+            ClearReadOnly(bak4Path);
             File.Delete(bak1Path);
             File.Delete(bak4Path);
 

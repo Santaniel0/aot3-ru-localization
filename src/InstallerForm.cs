@@ -257,6 +257,11 @@ namespace Aot3RuInstaller
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
             }
+            catch (UnauthorizedAccessException)
+            {
+                AppendLog("ОШИБКА: Нет прав на запись в папку игры.");
+                OfferAdminRestart("Нет прав на запись в папку с игрой (обычно это бывает в C:\\Program Files (x86)).\n\nПерезапустить установщик от имени администратора?");
+            }
             catch (Exception ex)
             {
                 AppendLog("ОШИБКА: " + ex.Message);
@@ -293,6 +298,11 @@ namespace Aot3RuInstaller
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
             }
+            catch (UnauthorizedAccessException)
+            {
+                AppendLog("ОШИБКА: Нет прав на запись в папку игры.");
+                OfferAdminRestart("Нет прав на восстановление файлов в папке игры.\n\nПерезапустить установщик от имени администратора?");
+            }
             catch (Exception ex)
             {
                 AppendLog("ОШИБКА: " + ex.Message);
@@ -301,6 +311,26 @@ namespace Aot3RuInstaller
             finally
             {
                 SetBusy(false);
+            }
+        }
+
+        private void OfferAdminRestart(string message)
+        {
+            var res = MessageBox.Show(this, message, "Требуются права администратора", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (res == DialogResult.Yes)
+            {
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = Application.ExecutablePath,
+                        UseShellExecute = true,
+                        Verb = "runas"
+                    };
+                    System.Diagnostics.Process.Start(psi);
+                    Close();
+                }
+                catch { }
             }
         }
     }
