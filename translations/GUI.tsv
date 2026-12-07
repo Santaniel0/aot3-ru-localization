@@ -4972,7 +4972,7 @@ PauseMenuItemText	3	Выйти из игры
 PauseMenuItemText	4	Прервать задание
 PauseMenuItemText	5	Сохранить игру
 PauseMenuItemText	6	Загрузить игру
-PauseMenuItemText	7	Специальные возможности
+PauseMenuItemText	7	Доступность
 PauseMenuItemText	8	Настройки
 PauseMenuItemText	9	Вернуться в штаб (до выезда)
 PauseMenuItemText	10	Выйти из воспоминаний Атакующего титана
@@ -12494,7 +12494,7 @@ UIConfigItemCategoryNameString	1	Управление
 UIConfigItemCategoryNameString	2	Камера
 UIConfigItemCategoryNameString	3	Звук
 UIConfigItemCategoryNameString	4	Графика
-UIConfigItemCategoryNameString	5	Специальные возможности
+UIConfigItemCategoryNameString	5	Доступность
 UIConfigItemCategoryNameString	6	Бой
 UIConfigItemDescription	0	Одновременная настройка параметров прицеливания, захвата цели и автоматического перемещения на УПМ.
 UIConfigItemDescription	1	Включение и отключение подсказок управления в правой части экрана.
