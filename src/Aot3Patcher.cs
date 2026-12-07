@@ -256,7 +256,8 @@ namespace Aot3RuInstaller
 
     public static class Aot3Patcher
     {
-        public const string AppVersion = "1.0.0";
+        public const string AppVersion = "1.0.1";
+        private const string BackupFolderName = ".aot3-ru-backup";
         private const string EmbeddedZipResource = "ru_translations.zip";
 
         private static readonly string[] StringTypeFiles = {
@@ -291,16 +292,42 @@ namespace Aot3RuInstaller
                 && File.Exists(Path.Combine(dir, @"asset\archive\data4.arc"));
         }
 
+        public static string GetBackupDir(string gameDir)
+        {
+            return Path.Combine(gameDir, BackupFolderName);
+        }
+
         public static bool HasBackup(string gameDir)
         {
             if (string.IsNullOrWhiteSpace(gameDir)) return false;
-            return File.Exists(Path.Combine(gameDir, @"asset\archive\data1.arc.bak"))
-                && File.Exists(Path.Combine(gameDir, @"asset\archive\data4.arc.bak"));
+            string bakDir = GetBackupDir(gameDir);
+            bool newBak = File.Exists(Path.Combine(bakDir, "data1.arc.bak"))
+                       && File.Exists(Path.Combine(bakDir, "data4.arc.bak"));
+            bool legacyBak = File.Exists(Path.Combine(gameDir, @"asset\archive\data1.arc.bak"))
+                          && File.Exists(Path.Combine(gameDir, @"asset\archive\data4.arc.bak"));
+            return newBak || legacyBak;
+        }
+
+        private static string NormalizePath(string p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return "";
+            return p.Trim().Replace('/', '\\').TrimEnd('\\');
+        }
+
+        private static string TryReadInstallDirFromManifest(string manifestPath)
+        {
+            try
+            {
+                if (!File.Exists(manifestPath)) return null;
+                string txt = File.ReadAllText(manifestPath, Encoding.UTF8);
+                var m = Regex.Match(txt, "\"installdir\"\\s+\"([^\"]+)\"", RegexOptions.IgnoreCase);
+                return m.Success ? m.Groups[1].Value.Trim() : "AOT3";
+            }
+            catch { return null; }
         }
 
         public static string AutoDetectGameDir()
         {
-            var candidates = new List<string>();
             var steamRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             try
@@ -308,7 +335,7 @@ namespace Aot3RuInstaller
                 using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
                 {
                     var p = k != null ? k.GetValue("SteamPath") as string : null;
-                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(p.Replace('/', '\\'));
+                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(NormalizePath(p));
                 }
             }
             catch { }
@@ -318,7 +345,7 @@ namespace Aot3RuInstaller
                 using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Valve\Steam"))
                 {
                     var p = k != null ? k.GetValue("InstallPath") as string : null;
-                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(p);
+                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(NormalizePath(p));
                 }
             }
             catch { }
@@ -328,12 +355,12 @@ namespace Aot3RuInstaller
                 using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Valve\Steam"))
                 {
                     var p = k != null ? k.GetValue("InstallPath") as string : null;
-                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(p);
+                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(NormalizePath(p));
                 }
             }
             catch { }
 
-            // Fallback common paths
+            // Fallback common roots
             steamRoots.Add(@"C:\Program Files (x86)\Steam");
             steamRoots.Add(@"C:\Program Files\Steam");
             steamRoots.Add(@"D:\Steam");
@@ -342,31 +369,60 @@ namespace Aot3RuInstaller
 
             var libraries = new HashSet<string>(steamRoots, StringComparer.OrdinalIgnoreCase);
             var rxPath = new Regex("\"path\"\\s+\"([^\"]+)\"", RegexOptions.IgnoreCase);
+            var rxLegacy = new Regex("^\\s*\"\\d+\"\\s+\"([A-Za-z]:[^\"]+)\"", RegexOptions.Multiline);
 
             foreach (var root in steamRoots)
             {
-                string vdf = Path.Combine(root, @"steamapps\libraryfolders.vdf");
-                if (!File.Exists(vdf)) continue;
+                string[] vdfs = {
+                    Path.Combine(root, @"config\libraryfolders.vdf"),
+                    Path.Combine(root, @"steamapps\libraryfolders.vdf")
+                };
+                foreach (var vdf in vdfs)
+                {
+                    try
+                    {
+                        if (!File.Exists(vdf)) continue;
+                        string text = File.ReadAllText(vdf, Encoding.UTF8);
+                        foreach (Match m in rxPath.Matches(text))
+                        {
+                            string lib = NormalizePath(m.Groups[1].Value.Replace(@"\\", @"\"));
+                            if (!string.IsNullOrWhiteSpace(lib)) libraries.Add(lib);
+                        }
+                        foreach (Match m in rxLegacy.Matches(text))
+                        {
+                            string lib = NormalizePath(m.Groups[1].Value.Replace(@"\\", @"\"));
+                            if (!string.IsNullOrWhiteSpace(lib)) libraries.Add(lib);
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // Tier 1: Authoritative Steam manifest for Full Game (AppID 2916700)
+            foreach (var lib in libraries)
+            {
                 try
                 {
-                    string text = File.ReadAllText(vdf, Encoding.UTF8);
-                    foreach (Match m in rxPath.Matches(text))
+                    string manifest = Path.Combine(lib, @"steamapps\appmanifest_2916700.acf");
+                    string installDir = TryReadInstallDirFromManifest(manifest);
+                    if (!string.IsNullOrWhiteSpace(installDir))
                     {
-                        string lib = m.Groups[1].Value.Replace(@"\\", @"\");
-                        if (!string.IsNullOrWhiteSpace(lib)) libraries.Add(lib);
+                        string full = Path.Combine(Path.Combine(lib, @"steamapps\common"), installDir);
+                        if (IsValidGameDir(full)) return full;
                     }
                 }
                 catch { }
             }
 
+            // Tier 2: Heuristic fallback across libraries (skipping Demo AppID 4517540)
             foreach (var lib in libraries)
             {
-                candidates.Add(Path.Combine(lib, @"steamapps\common\AOT3"));
-            }
-
-            foreach (var c in candidates)
-            {
-                if (IsValidGameDir(c)) return c;
+                try
+                {
+                    string c = Path.Combine(lib, @"steamapps\common\AOT3");
+                    if (IsValidGameDir(c)) return c;
+                }
+                catch { }
             }
 
             return "";
@@ -548,9 +604,12 @@ namespace Aot3RuInstaller
                 File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
         }
 
-        private static void WriteArcAtomic(string targetPath, List<ArcEntry> entries)
+        private static void WriteArcAtomic(string targetPath, string tempDir, List<ArcEntry> entries)
         {
-            string tmpPath = targetPath + ".ru_tmp";
+            // IMPORTANT: Never create temporary files inside asset\archive\ because AOT3.exe mounts
+            // EVERY file matching magic 0x9186A482 in asset\archive\* alphabetically!
+            Directory.CreateDirectory(tempDir);
+            string tmpPath = Path.Combine(tempDir, Path.GetFileName(targetPath) + ".ru_tmp");
             try
             {
                 using (var fs = File.Create(tmpPath))
@@ -596,8 +655,18 @@ namespace Aot3RuInstaller
                 }
 
                 ClearReadOnly(targetPath);
-                if (File.Exists(targetPath)) File.Delete(targetPath);
-                File.Move(tmpPath, targetPath);
+                try
+                {
+                    if (File.Exists(targetPath))
+                        File.Replace(tmpPath, targetPath, null, true);
+                    else
+                        File.Move(tmpPath, targetPath);
+                }
+                catch (Exception)
+                {
+                    if (File.Exists(targetPath)) File.Delete(targetPath);
+                    File.Move(tmpPath, targetPath);
+                }
             }
             catch
             {
@@ -668,10 +737,41 @@ namespace Aot3RuInstaller
             Action<string> info = m => { if (log != null) log(m); };
 
             string exePath = Path.Combine(gameDir, "AOT3.exe");
-            string data1Path = Path.Combine(gameDir, @"asset\archive\data1.arc");
-            string data4Path = Path.Combine(gameDir, @"asset\archive\data4.arc");
-            string bak1Path = data1Path + ".bak";
-            string bak4Path = data4Path + ".bak";
+            string archiveDir = Path.Combine(gameDir, @"asset\archive");
+            string data1Path = Path.Combine(archiveDir, "data1.arc");
+            string data4Path = Path.Combine(archiveDir, "data4.arc");
+
+            // CRITICAL: Backups MUST live OUTSIDE asset\archive\ because AOT3.exe enumerates
+            // asset\archive\* alphabetically and mounts ANY file with magic 0x9186A482
+            // (so data1.arc.bak inside asset\archive\ would silently overwrite patched data1.arc!).
+            string bakDir = GetBackupDir(gameDir);
+            Directory.CreateDirectory(bakDir);
+            string bak1Path = Path.Combine(bakDir, "data1.arc.bak");
+            string bak4Path = Path.Combine(bakDir, "data4.arc.bak");
+
+            // Auto-migrate legacy v1.0.0 backups out of asset\archive\ if present
+            string legacyBak1 = data1Path + ".bak";
+            string legacyBak4 = data4Path + ".bak";
+            if (File.Exists(legacyBak1))
+            {
+                info("Перенос старого бэкапа data1.arc.bak из asset\\archive\\ в " + BackupFolderName + "...");
+                ClearReadOnly(legacyBak1);
+                if (!File.Exists(bak1Path)) File.Move(legacyBak1, bak1Path);
+                else File.Delete(legacyBak1);
+            }
+            if (File.Exists(legacyBak4))
+            {
+                info("Перенос старого бэкапа data4.arc.bak из asset\\archive\\ в " + BackupFolderName + "...");
+                ClearReadOnly(legacyBak4);
+                if (!File.Exists(bak4Path)) File.Move(legacyBak4, bak4Path);
+                else File.Delete(legacyBak4);
+            }
+            // Clean any stray .ru_tmp files in asset\archive\
+            foreach (var stray in Directory.GetFiles(archiveDir, "*.ru_tmp"))
+            {
+                ClearReadOnly(stray);
+                File.Delete(stray);
+            }
 
             prog(5);
             info("Чтение параметров шифрования из AOT3.exe...");
@@ -717,7 +817,7 @@ namespace Aot3RuInstaller
                 }
                 else
                 {
-                    info("Создание резервных копий data1.arc.bak и data4.arc.bak...");
+                    info("Создание резервных копий в папке " + BackupFolderName + "...");
                     File.Copy(data1Path, bak1Path, false);
                     File.Copy(data4Path, bak4Path, false);
                     result.BackupCreated = true;
@@ -786,7 +886,7 @@ namespace Aot3RuInstaller
 
             prog(75);
             info("Запись data1.arc...");
-            WriteArcAtomic(data1Path, entries1);
+            WriteArcAtomic(data1Path, bakDir, entries1);
 
             // Patch data4.arc (PC menu & settings overrides)
             prog(82);
@@ -833,13 +933,63 @@ namespace Aot3RuInstaller
             info(string.Format("data4.arc: переведено {0} файлов ({1} строк), переименовано меток языка: {2}.",
                 result.Data4FilesPatched, result.Data4StringsPatched, renamed4));
 
-            prog(92);
+            prog(90);
             info("Запись data4.arc...");
-            WriteArcAtomic(data4Path, entries4);
+            WriteArcAtomic(data4Path, bakDir, entries4);
+
+            // Post-write read-back verification directly from disk!
+            prog(96);
+            info("Проверка записанных архивов на диске...");
+            VerifyPatchedArchiveOnDisk(data1Path, data4Path, crypto, archiveDir, info);
 
             prog(100);
-            info("Готово! Русификатор успешно установлен.");
+            info("Готово! Русификатор успешно установлен и проверен на диске.");
             return result;
+        }
+
+        private static void VerifyPatchedArchiveOnDisk(string data1Path, string data4Path, Aot3Crypto crypto, string archiveDir, Action<string> info)
+        {
+            // Ensure NO extra files with Katana .arc magic exist in asset\archive\ that could override data1/data4
+            var expectedArcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "data0.arc", "data1.arc", "data2.arc", "data3.arc", "data4.arc"
+            };
+            foreach (var f in Directory.GetFiles(archiveDir))
+            {
+                string fn = Path.GetFileName(f);
+                if (!expectedArcs.Contains(fn))
+                {
+                    // Check if file has .arc magic 0x9186A482
+                    try
+                    {
+                        using (var fs = File.OpenRead(f))
+                        if (fs.Length >= 4)
+                        {
+                            byte[] hdr = new byte[4];
+                            fs.Read(hdr, 0, 4);
+                            if (BitConverter.ToUInt32(hdr, 0) == 0x9186A482U)
+                                info("ВНИМАНИЕ: в asset\\archive\\ найден посторонний архив '" + fn + "' — движок может загрузить его поверх перевода!");
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // Re-read data1.arc ENG TitleMenuText[51] and FRA TitleMenuText[57]
+            var d1 = ReadArc(data1Path);
+            var map1 = new Dictionary<ulong, ArcEntry>(d1.Count);
+            foreach (var e in d1) map1[e.Hash] = e;
+            var tmtEng1 = TextBin.Parse(crypto.Decrypt(map1[Aot3Crypto.HashPath("./asset/bulk/text_data/ENG/TitleMenuText.bin")].RawData));
+            if (tmtEng1.Entries.Count <= 51 || tmtEng1.Entries[51].Text != "Русский")
+                throw new IOException("Проверка на диске не прошла: data1.arc не содержит «Русский» (возможно, антивирус заблокировал запись).");
+
+            // Re-read data4.arc ENG TitleMenuText[51] (slot 12) and FRA TitleMenuText[51] (slot 20)
+            var d4 = ReadArc(data4Path);
+            var tmtEng4 = TextBin.Parse(crypto.Decrypt(d4[12].RawData));
+            var tmtFra4 = TextBin.Parse(crypto.Decrypt(d4[20].RawData));
+            if (tmtEng4.Entries.Count <= 51 || tmtEng4.Entries[51].Text != "Русский" ||
+                tmtFra4.Entries.Count <= 57 || tmtFra4.Entries[57].Text != "Продолжить")
+                throw new IOException("Проверка на диске не прошла: data4.arc не содержит переведённого меню (возможно, антивирус заблокировал запись).");
         }
 
         public static void Uninstall(string gameDir, Action<int> reportProgress, Action<string> log)
@@ -849,10 +999,17 @@ namespace Aot3RuInstaller
             if (IsGameRunning())
                 throw new InvalidOperationException("Игра AOT3 сейчас запущена! Пожалуйста, закройте игру перед удалением.");
 
-            string data1Path = Path.Combine(gameDir, @"asset\archive\data1.arc");
-            string data4Path = Path.Combine(gameDir, @"asset\archive\data4.arc");
-            string bak1Path = data1Path + ".bak";
-            string bak4Path = data4Path + ".bak";
+            string archiveDir = Path.Combine(gameDir, @"asset\archive");
+            string data1Path = Path.Combine(archiveDir, "data1.arc");
+            string data4Path = Path.Combine(archiveDir, "data4.arc");
+            string bakDir = GetBackupDir(gameDir);
+
+            string bak1Path = File.Exists(Path.Combine(bakDir, "data1.arc.bak"))
+                ? Path.Combine(bakDir, "data1.arc.bak")
+                : (data1Path + ".bak");
+            string bak4Path = File.Exists(Path.Combine(bakDir, "data4.arc.bak"))
+                ? Path.Combine(bakDir, "data4.arc.bak")
+                : (data4Path + ".bak");
 
             if (!File.Exists(bak1Path) || !File.Exists(bak4Path))
                 throw new FileNotFoundException("Файлы резервных копий (.bak) не найдены. Восстановите оригинальные файлы через «Проверить целостность файлов» в Steam.");
@@ -871,6 +1028,12 @@ namespace Aot3RuInstaller
             ClearReadOnly(bak4Path);
             File.Delete(bak1Path);
             File.Delete(bak4Path);
+            try
+            {
+                if (Directory.Exists(bakDir) && Directory.GetFileSystemEntries(bakDir).Length == 0)
+                    Directory.Delete(bakDir);
+            }
+            catch { }
 
             if (reportProgress != null) reportProgress(100);
             if (log != null) log("Готово! Оригинальные файлы игры полностью восстановлены.");

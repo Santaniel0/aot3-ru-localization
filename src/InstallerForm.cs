@@ -245,12 +245,14 @@ namespace Aot3RuInstaller
                 MessageBox.Show(
                     this,
                     string.Format(
-                        "Русификатор успешно установлен!\n\n" +
-                        "Обновлено файлов: {0} ({1} строк).\n\n" +
+                        "Русификатор успешно установлен и проверен на диске!\n\n" +
+                        "Папка игры: {0}\n" +
+                        "Обновлено файлов: {1} ({2} строк).\n\n" +
                         "Как включить русский язык в игре:\n" +
                         "1. Запустите A.O.T. 3\n" +
                         "2. Откройте Display Language / Settings → Язык интерфейса\n" +
                         "3. Выберите «Русский» (бывший слот Français).",
+                        dir,
                         res.Data1FilesPatched + res.Data4FilesPatched,
                         res.Data1StringsPatched + res.Data4StringsPatched),
                     "Установка завершена",
