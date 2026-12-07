@@ -1,0 +1,11 @@
+obj/
+dist/
+*.bak
+*.ru_tmp
+*.arc
+*.exe
+*.pdb
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store
