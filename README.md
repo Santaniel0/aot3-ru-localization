@@ -1,13 +1,30 @@
 # Attack on Titan 3 (A.O.T. 3) — Полный русификатор
 
-[![Build & Release](https://img.shields.io/badge/Windows-Installer%20.exe-1f6f4a)](https://github.com/Santaniel0/aot3-ru-localization/releases/latest)
-[![Coverage](https://img.shields.io/badge/Перевод-44%20422%20строки-blue)](#особенности)
+[![Скачать бесплатно в Telegram](https://img.shields.io/badge/Скачать%20бесплатно-@VhodEstBot%20(%21AOT3)-26A5E4?logo=telegram&logoColor=white)](https://t.me/VhodEstBot)
+[![Coverage](https://img.shields.io/badge/Перевод-44%20422%20строки-1f6f4a)](#особенности)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Полная текстовая локализация **Attack on Titan 3 / A.O.T. 3** (Steam / PC) на русский язык с открытым исходным кодом.  
 Переведены сюжетные субтитры, все диалоги, меню, PC-настройки, подсказки клавиш, обучение, навыки, снаряжение и энциклопедия.
 
 > **Важно:** репозиторий **не содержит** оригинальных файлов игры или ключей Koei Tecmo. Установщик патчит ваши собственные файлы `data1.arc` и `data4.arc` локально и автоматически создаёт резервные копии.
+
+---
+
+## Как скачать и установить (БЕСПЛАТНО)
+
+Готовый портативный установщик **`AOT3_RuInstaller.exe`** (1,34 МБ) выдаётся **бесплатно** в Telegram-боте:
+
+1. Откройте бота **[@VhodEstBot](https://t.me/VhodEstBot)** в Telegram.
+2. Отправьте команду:
+   ```text
+   !AOT3
+   ```
+3. Бот бесплатно отправит готовый файл **`AOT3_RuInstaller.exe`**.
+4. Закройте игру **A.O.T. 3**, запустите `AOT3_RuInstaller.exe` и нажмите **«Установить русификатор»** (установщик сам найдёт папку Steam и сделает бэкап оригиналов за ~5 секунд).
+5. Запустите игру → **Display Language** (или **Settings → Display Language**) → выберите **«Русский»** *(бывший слот Français)*.
+
+> **О предупреждении Windows SmartScreen:** установщик не имеет платной цифровой подписи, поэтому Windows может показать окно «Защита системы». Нажмите *«Подробнее» → «Выполнить в любом случае»*, либо проверьте открытый исходный код в этом репозитории и соберите `.exe` самостоятельно за 2 секунды командой `build.bat`.
 
 ---
 
@@ -22,22 +39,9 @@
 
 ---
 
-## Установка (Windows)
-
-1. Закройте игру **A.O.T. 3**, если она запущена.
-2. Скачайте **`AOT3_RuInstaller.exe`** со страницы [Releases](https://github.com/Santaniel0/aot3-ru-localization/releases/latest).
-3. Запустите `AOT3_RuInstaller.exe`:
-   - Установщик автоматически найдёт папку с игрой в Steam (при необходимости укажите путь вручную через **«Обзор...»**).
-   - Нажмите **«Установить русификатор»** (займёт ~5 секунд).
-4. Запустите игру → откройте **Display Language** (или **Settings → Display Language**) → выберите **«Русский»**.
-
-> **О предупреждении Windows SmartScreen:** установщик не имеет платной цифровой подписи, поэтому Windows может показать окно «Защита системы». Нажмите *«Подробнее» → «Выполнить в любом случае»*, либо соберите `.exe` самостоятельно из открытого исходного кода за 2 секунды командой `build.bat` (Visual Studio не нужна).
-
----
-
 ## Установка на Linux / Steam Deck (через Proton / CLI)
 
-Установщик поддерживает работу из командной строки без GUI:
+Установщик из [@VhodEstBot](https://t.me/VhodEstBot) поддерживает работу из командной строки без GUI:
 
 ```bash
 # Установка
@@ -56,9 +60,9 @@ AOT3_RuInstaller.exe --uninstall "/path/to/steamapps/common/AOT3"
 
 ---
 
-## Сборка из исходников
+## Самостоятельная сборка из исходников
 
-На Windows 10/11 достаточно запустить [`build.bat`](build.bat) — скрипт использует встроенный в Windows компилятор `.NET Framework 4.x` (`csc.exe`), упаковывает папку `translations/` внутрь ресурса и собирает единый `dist\AOT3_RuInstaller.exe`.
+На Windows 10/11 можно собрать установщик вручную — достаточно запустить [`build.bat`](build.bat) (используется встроенный в Windows компилятор `.NET Framework 4.x`, Visual Studio не нужна).
 
 ---
 
@@ -72,7 +76,6 @@ AOT3_RuInstaller.exe --uninstall "/path/to/steamapps/common/AOT3"
 ├── translations/            # 10 открытых UTF-8 TSV-файлов по категориям (все 722 таблицы, 44 422 строки)
 ├── tests/
 │   └── Aot3LocTests.cs      # Набор из 10 бинарных тестов целостности
-├── .github/workflows/       # Автоматическая сборка релиза в GitHub Actions
 ├── build.bat                # Локальная сборка AOT3_RuInstaller.exe в 1 клик
 ├── GLOSSARY.md              # Глоссарий терминов и правил перевода
 └── CONTRIBUTING.md          # Инструкция по правкам и Pull Request
@@ -82,7 +85,7 @@ AOT3_RuInstaller.exe --uninstall "/path/to/steamapps/common/AOT3"
 
 ## English Summary
 
-Full Russian fan localization for **Attack on Titan 3 / A.O.T. 3 (Steam / PC)** covering all **44,422** lines across `data1.arc` and `data4.arc`, with native dual-gender `<pronoun>male|female</pronoun>` protagonist support (815 tags). Replaces the `Français` slot with `Русский` across all 9 language menus while leaving English and the other 7 languages untouched. No copyrighted game assets are included in this repository — the open-source installer patches your local game archives in-place with automatic backup and one-click uninstall.
+Full Russian fan localization for **Attack on Titan 3 / A.O.T. 3 (Steam / PC)** covering all **44,422** lines across `data1.arc` and `data4.arc`, with native dual-gender `<pronoun>male|female</pronoun>` protagonist support (815 tags). Replaces the `Français` slot with `Русский` across all 9 language menus while leaving English and the other 7 languages untouched. Get the free ready-to-run installer via Telegram bot [@VhodEstBot](https://t.me/VhodEstBot) (`!AOT3`) or build locally with `build.bat`.
 
 ---
 
