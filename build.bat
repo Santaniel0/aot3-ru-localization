@@ -22,7 +22,7 @@ obj\PackPayload.exe translations obj\ru_translations.zip
 if errorlevel 1 exit /b 1
 
 echo [3/3] Compiling dist\AOT3_RuInstaller.exe...
-"%CSC%" /nologo /optimize+ /target:winexe /out:dist\AOT3_RuInstaller.exe ^
+"%CSC%" /nologo /optimize+ /codepage:65001 /target:winexe /out:dist\AOT3_RuInstaller.exe ^
   /resource:obj\ru_translations.zip,ru_translations.zip ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
   /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
