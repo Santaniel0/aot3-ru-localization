@@ -1,0 +1,866 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+
+namespace Aot3RuInstaller
+{
+    public sealed class ArcEntry
+    {
+        public ulong Hash;
+        public uint Flag;
+        public uint Pad;
+        public byte[] RawData;
+    }
+
+    public sealed class TextEntry
+    {
+        public uint Id;
+        public byte[] Meta; // 12 bytes
+        public string Text;
+    }
+
+    public sealed class TextBin
+    {
+        public byte[] HeaderExtra; // 8 bytes
+        public readonly List<TextEntry> Entries = new List<TextEntry>();
+
+        public static TextBin Parse(byte[] data)
+        {
+            if (data == null || data.Length < 16)
+                throw new InvalidDataException("TextBin payload too short.");
+
+            int count = BitConverter.ToInt32(data, 0);
+            int poolSize = BitConverter.ToInt32(data, 4);
+            if (count < 0 || poolSize < 0 || 16L + (long)count * 20L + poolSize != data.Length)
+                throw new InvalidDataException(string.Format(
+                    "TextBin size mismatch (count={0}, pool={1}, len={2}).", count, poolSize, data.Length));
+
+            var tb = new TextBin { HeaderExtra = new byte[8] };
+            Buffer.BlockCopy(data, 8, tb.HeaderExtra, 0, 8);
+
+            int tableEnd = 16 + count * 20;
+            for (int i = 0; i < count; i++)
+            {
+                int eo = 16 + i * 20;
+                uint id = BitConverter.ToUInt32(data, eo);
+                int rel = BitConverter.ToInt32(data, eo + 4);
+                byte[] meta = new byte[12];
+                Buffer.BlockCopy(data, eo + 8, meta, 0, 12);
+
+                int strOff = eo + 4 + rel;
+                if (strOff < tableEnd || strOff >= data.Length)
+                    throw new InvalidDataException("TextBin string offset out of bounds at index " + i);
+
+                int end = strOff;
+                while (end < data.Length && data[end] != 0) end++;
+                string text = Encoding.UTF8.GetString(data, strOff, end - strOff);
+
+                tb.Entries.Add(new TextEntry { Id = id, Meta = meta, Text = text });
+            }
+            return tb;
+        }
+
+        public byte[] Build()
+        {
+            int count = Entries.Count;
+            int tableEnd = 16 + count * 20;
+            using (var poolMs = new MemoryStream())
+            {
+                int[] strPoolOffsets = new int[count];
+                for (int i = 0; i < count; i++)
+                {
+                    strPoolOffsets[i] = (int)poolMs.Position;
+                    byte[] utf8 = Encoding.UTF8.GetBytes(Entries[i].Text ?? "");
+                    poolMs.Write(utf8, 0, utf8.Length);
+                    poolMs.WriteByte(0);
+                }
+
+                byte[] pool = poolMs.ToArray();
+                byte[] result = new byte[tableEnd + pool.Length];
+                Buffer.BlockCopy(BitConverter.GetBytes(count), 0, result, 0, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(pool.Length), 0, result, 4, 4);
+                Buffer.BlockCopy(HeaderExtra, 0, result, 8, 8);
+
+                for (int i = 0; i < count; i++)
+                {
+                    int eo = 16 + i * 20;
+                    int targetOff = tableEnd + strPoolOffsets[i];
+                    int rel = targetOff - (eo + 4);
+                    Buffer.BlockCopy(BitConverter.GetBytes(Entries[i].Id), 0, result, eo, 4);
+                    Buffer.BlockCopy(BitConverter.GetBytes(rel), 0, result, eo + 4, 4);
+                    Buffer.BlockCopy(Entries[i].Meta, 0, result, eo + 8, 12);
+                }
+                Buffer.BlockCopy(pool, 0, result, tableEnd, pool.Length);
+                return result;
+            }
+        }
+    }
+
+    public sealed class Aot3Crypto
+    {
+        private const int KeyOffset = 0x3F2B3F4;
+        private const int IvOffset = 0x362E660;
+        private const int TailOffset = 0x362E310;
+
+        public readonly byte[] Key;
+        public readonly byte[] Iv;
+        public readonly byte[] Tail;
+
+        public Aot3Crypto(string exePath)
+        {
+            var fi = new FileInfo(exePath);
+            if (!fi.Exists)
+                throw new FileNotFoundException("Файл AOT3.exe не найден.", exePath);
+            if (fi.Length < KeyOffset + 32)
+                throw new InvalidDataException("Файл AOT3.exe повреждён или имеет неподдерживаемый размер.");
+
+            Key = new byte[32];
+            Iv = new byte[16];
+            Tail = new byte[304];
+
+            using (var fs = File.OpenRead(exePath))
+            {
+                byte[] rawKey = new byte[32];
+                fs.Position = KeyOffset;
+                ReadExact(fs, rawKey, 32);
+                for (int w = 0; w < 8; w++)
+                {
+                    Key[w * 4 + 0] = rawKey[w * 4 + 3];
+                    Key[w * 4 + 1] = rawKey[w * 4 + 2];
+                    Key[w * 4 + 2] = rawKey[w * 4 + 1];
+                    Key[w * 4 + 3] = rawKey[w * 4 + 0];
+                }
+
+                fs.Position = IvOffset;
+                ReadExact(fs, Iv, 16);
+
+                fs.Position = TailOffset;
+                ReadExact(fs, Tail, 304);
+            }
+        }
+
+        private static void ReadExact(Stream s, byte[] buf, int count)
+        {
+            int off = 0;
+            while (off < count)
+            {
+                int r = s.Read(buf, off, count - off);
+                if (r <= 0) throw new EndOfStreamException("Unexpected EOF while reading AOT3.exe.");
+                off += r;
+            }
+        }
+
+        public byte[] Decrypt(byte[] data)
+        {
+            byte[] outBuf = (byte[])data.Clone();
+            int fullLen = (data.Length / 16) * 16;
+            byte[] lastCt = (byte[])Iv.Clone();
+
+            if (fullLen > 0)
+            {
+                using (var aes = Aes.Create())
+                {
+                    aes.KeySize = 256;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.None;
+                    aes.Key = Key;
+                    aes.IV = Iv;
+                    using (var dec = aes.CreateDecryptor())
+                        dec.TransformBlock(data, 0, fullLen, outBuf, 0);
+                }
+                Buffer.BlockCopy(data, fullLen - 16, lastCt, 0, 16);
+            }
+
+            int rem = data.Length - fullLen;
+            if (rem > 0)
+            {
+                int prev = lastCt[0];
+                for (int j = 0; j < rem; j++)
+                {
+                    byte ct = data[fullLen + j];
+                    int idx = prev % 19;
+                    outBuf[fullLen + j] = (byte)(ct ^ Tail[idx * 16 + j] ^ lastCt[j]);
+                    prev = ct;
+                }
+            }
+            return outBuf;
+        }
+
+        public byte[] Encrypt(byte[] plain)
+        {
+            byte[] outBuf = (byte[])plain.Clone();
+            int fullLen = (plain.Length / 16) * 16;
+            byte[] lastCt = (byte[])Iv.Clone();
+
+            if (fullLen > 0)
+            {
+                using (var aes = Aes.Create())
+                {
+                    aes.KeySize = 256;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.None;
+                    aes.Key = Key;
+                    aes.IV = Iv;
+                    using (var enc = aes.CreateEncryptor())
+                        enc.TransformBlock(plain, 0, fullLen, outBuf, 0);
+                }
+                Buffer.BlockCopy(outBuf, fullLen - 16, lastCt, 0, 16);
+            }
+
+            int rem = plain.Length - fullLen;
+            if (rem > 0)
+            {
+                int prev = lastCt[0];
+                for (int j = 0; j < rem; j++)
+                {
+                    int idx = prev % 19;
+                    byte ct = (byte)(plain[fullLen + j] ^ Tail[idx * 16 + j] ^ lastCt[j]);
+                    outBuf[fullLen + j] = ct;
+                    prev = ct;
+                }
+            }
+            return outBuf;
+        }
+
+        public static ulong HashPath(string s)
+        {
+            ulong h = 0xCBF29CE484222325UL;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '.' || c == '/') c = '_';
+                else if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                h ^= (ulong)(sbyte)(byte)c;
+                h *= 0x100000001B3UL;
+            }
+            return h;
+        }
+    }
+
+    public sealed class PatchResult
+    {
+        public int Data1FilesPatched;
+        public int Data1StringsPatched;
+        public int Data4FilesPatched;
+        public int Data4StringsPatched;
+        public bool BackupCreated;
+        public bool UsedExistingBackup;
+    }
+
+    public static class Aot3Patcher
+    {
+        public const string AppVersion = "1.0.0";
+        private const string EmbeddedZipResource = "ru_translations.zip";
+
+        private static readonly string[] StringTypeFiles = {
+            "text_data/Type/Common/StringType_GUI.bin",
+            "text_data/Type/Common/StringType_PM.bin",
+            "text_data/Type/Common/StringType_JK.bin",
+            "text_data/Type/Common/StringType_NM.bin",
+            "text_data/Type/Common/StringType_SI.bin",
+            "text_data/Type/Common/StringType_MEV.bin",
+            "text_data/Type/Common/StringType_CEV.bin",
+            "text_data/Type/Common/StringType_DM.bin",
+            "text_data/Type/Common/StringType_RT.bin",
+            "text_data/Type/Common/StringType_GEV.bin",
+            "text_data/Type/Common/StringType_SV.bin",
+            "text_data/Type/Common/StringType_VMES.bin"
+        };
+
+        private static readonly string[] AllLangs = {
+            "JPN", "ENG", "FRA", "ITA", "GER", "ESE", "SCH", "TCH", "HAN"
+        };
+
+        public static bool IsGameRunning()
+        {
+            return Process.GetProcessesByName("AOT3").Length > 0;
+        }
+
+        public static bool IsValidGameDir(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return false;
+            return File.Exists(Path.Combine(dir, "AOT3.exe"))
+                && File.Exists(Path.Combine(dir, @"asset\archive\data1.arc"))
+                && File.Exists(Path.Combine(dir, @"asset\archive\data4.arc"));
+        }
+
+        public static bool HasBackup(string gameDir)
+        {
+            if (string.IsNullOrWhiteSpace(gameDir)) return false;
+            return File.Exists(Path.Combine(gameDir, @"asset\archive\data1.arc.bak"))
+                && File.Exists(Path.Combine(gameDir, @"asset\archive\data4.arc.bak"));
+        }
+
+        public static string AutoDetectGameDir()
+        {
+            var candidates = new List<string>();
+            var steamRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
+                {
+                    var p = k != null ? k.GetValue("SteamPath") as string : null;
+                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(p.Replace('/', '\\'));
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Valve\Steam"))
+                {
+                    var p = k != null ? k.GetValue("InstallPath") as string : null;
+                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(p);
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Valve\Steam"))
+                {
+                    var p = k != null ? k.GetValue("InstallPath") as string : null;
+                    if (!string.IsNullOrWhiteSpace(p)) steamRoots.Add(p);
+                }
+            }
+            catch { }
+
+            // Fallback common paths
+            steamRoots.Add(@"C:\Program Files (x86)\Steam");
+            steamRoots.Add(@"C:\Program Files\Steam");
+            steamRoots.Add(@"D:\Steam");
+            steamRoots.Add(@"D:\SteamLibrary");
+            steamRoots.Add(@"E:\SteamLibrary");
+
+            var libraries = new HashSet<string>(steamRoots, StringComparer.OrdinalIgnoreCase);
+            var rxPath = new Regex("\"path\"\\s+\"([^\"]+)\"", RegexOptions.IgnoreCase);
+
+            foreach (var root in steamRoots)
+            {
+                string vdf = Path.Combine(root, @"steamapps\libraryfolders.vdf");
+                if (!File.Exists(vdf)) continue;
+                try
+                {
+                    string text = File.ReadAllText(vdf, Encoding.UTF8);
+                    foreach (Match m in rxPath.Matches(text))
+                    {
+                        string lib = m.Groups[1].Value.Replace(@"\\", @"\");
+                        if (!string.IsNullOrWhiteSpace(lib)) libraries.Add(lib);
+                    }
+                }
+                catch { }
+            }
+
+            foreach (var lib in libraries)
+            {
+                candidates.Add(Path.Combine(lib, @"steamapps\common\AOT3"));
+            }
+
+            foreach (var c in candidates)
+            {
+                if (IsValidGameDir(c)) return c;
+            }
+
+            return "";
+        }
+
+        public static Dictionary<string, Dictionary<int, string>> LoadTranslations(string externalDir, Action<string> log)
+        {
+            var dict = new Dictionary<string, Dictionary<int, string>>(StringComparer.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(externalDir) && Directory.Exists(externalDir))
+            {
+                if (log != null) log("Загрузка переводов из папки: " + externalDir);
+                foreach (var file in Directory.GetFiles(externalDir, "*.tsv", SearchOption.AllDirectories))
+                {
+                    string rel = file.Substring(externalDir.Length).TrimStart('\\', '/').Replace('\\', '/');
+                    if (rel.Equals("GUI/ArticleString.tsv", StringComparison.OrdinalIgnoreCase)) continue;
+                    LoadTsvIntoDict(rel, File.ReadAllLines(file, Encoding.UTF8), dict);
+                }
+                return dict;
+            }
+
+            var asm = Assembly.GetExecutingAssembly();
+            Stream resStream = asm.GetManifestResourceStream(EmbeddedZipResource);
+            if (resStream == null)
+            {
+                foreach (var name in asm.GetManifestResourceNames())
+                {
+                    if (name.EndsWith(EmbeddedZipResource, StringComparison.OrdinalIgnoreCase))
+                    {
+                        resStream = asm.GetManifestResourceStream(name);
+                        break;
+                    }
+                }
+            }
+
+            if (resStream == null)
+                throw new InvalidOperationException("Встроенный пакет переводов (ru_translations.zip) не найден в исполняемом файле.");
+
+            using (resStream)
+            using (var zip = new ZipArchive(resStream, ZipArchiveMode.Read))
+            {
+                foreach (var entry in zip.Entries)
+                {
+                    if (!entry.FullName.EndsWith(".tsv", StringComparison.OrdinalIgnoreCase)) continue;
+                    string rel = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (rel.Equals("GUI/ArticleString.tsv", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    using (var sr = new StreamReader(entry.Open(), Encoding.UTF8))
+                    {
+                        var lines = new List<string>();
+                        string line;
+                        while ((line = sr.ReadLine()) != null) lines.Add(line);
+                        LoadTsvIntoDict(rel, lines, dict);
+                    }
+                }
+            }
+
+            if (log != null) log("Загружено встроенных таблиц перевода: " + dict.Count);
+            return dict;
+        }
+
+        private static void LoadTsvIntoDict(string relPath, IEnumerable<string> lines, Dictionary<string, Dictionary<int, string>> dict)
+        {
+            // Supports both:
+            // 1) Consolidated per-category TSV at root: "<Cat>.tsv" with lines "<Table>\t<Index>\t<Text>"
+            // 2) Per-table TSV in subfolder: "<Cat>/<Table>.tsv" with lines "<Index>\t<Text>"
+            if (!relPath.Contains("/"))
+            {
+                string cat = Path.GetFileNameWithoutExtension(relPath);
+                foreach (var line in lines)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    int tab1 = line.IndexOf('\t');
+                    if (tab1 <= 0) continue;
+                    int tab2 = line.IndexOf('\t', tab1 + 1);
+                    if (tab2 <= tab1 + 1) continue;
+
+                    string table = line.Substring(0, tab1);
+                    if (cat.Equals("GUI", StringComparison.OrdinalIgnoreCase) &&
+                        table.Equals("ArticleString", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    int idx;
+                    if (!int.TryParse(line.Substring(tab1 + 1, tab2 - tab1 - 1), out idx)) continue;
+                    string key = cat + "/" + table + ".tsv";
+                    Dictionary<int, string> map;
+                    if (!dict.TryGetValue(key, out map))
+                    {
+                        map = new Dictionary<int, string>();
+                        dict[key] = map;
+                    }
+                    map[idx] = UnescapeTsv(line.Substring(tab2 + 1));
+                }
+            }
+            else
+            {
+                dict[relPath] = ParseTsvLines(lines);
+            }
+        }
+
+        private static Dictionary<int, string> ParseTsvLines(IEnumerable<string> lines)
+        {
+            var overrides = new Dictionary<int, string>();
+            foreach (var line in lines)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                int tab = line.IndexOf('\t');
+                if (tab <= 0) continue;
+                int idx;
+                if (!int.TryParse(line.Substring(0, tab), out idx)) continue;
+                overrides[idx] = UnescapeTsv(line.Substring(tab + 1));
+            }
+            return overrides;
+        }
+
+        private static string UnescapeTsv(string s)
+        {
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] == '\\' && i + 1 < s.Length)
+                {
+                    char n = s[++i];
+                    if (n == 'n') sb.Append('\n');
+                    else if (n == 'r') sb.Append('\r');
+                    else if (n == 't') sb.Append('\t');
+                    else if (n == '\\') sb.Append('\\');
+                    else { sb.Append('\\'); sb.Append(n); }
+                }
+                else sb.Append(s[i]);
+            }
+            return sb.ToString();
+        }
+
+        private static List<ArcEntry> ReadArc(string path)
+        {
+            var list = new List<ArcEntry>();
+            using (var fs = File.OpenRead(path))
+            using (var br = new BinaryReader(fs))
+            {
+                uint magic = br.ReadUInt32();
+                if (magic != 0x9186A482U)
+                    throw new InvalidDataException("Неверная сигнатура архива: " + Path.GetFileName(path));
+                uint ver = br.ReadUInt32();
+                if (ver != 1U)
+                    throw new InvalidDataException("Неподдерживаемая версия архива: " + ver);
+                br.ReadUInt64(); // hdrSz
+                br.ReadUInt32(); // entSz
+                uint count = br.ReadUInt32();
+                ulong tblOff = br.ReadUInt64();
+
+                var meta = new List<Tuple<ulong, uint, uint, ulong, ulong>>((int)count);
+                fs.Position = (long)tblOff;
+                for (uint i = 0; i < count; i++)
+                {
+                    ulong h = br.ReadUInt64();
+                    uint fl = br.ReadUInt32();
+                    uint pd = br.ReadUInt32();
+                    ulong sz = br.ReadUInt64();
+                    ulong off = br.ReadUInt64();
+                    meta.Add(Tuple.Create(h, fl, pd, sz, off));
+                }
+
+                foreach (var m in meta)
+                {
+                    fs.Position = (long)m.Item5;
+                    byte[] raw = br.ReadBytes((int)m.Item4);
+                    list.Add(new ArcEntry { Hash = m.Item1, Flag = m.Item2, Pad = m.Item3, RawData = raw });
+                }
+            }
+            return list;
+        }
+
+        private static void WriteArcAtomic(string targetPath, List<ArcEntry> entries)
+        {
+            string tmpPath = targetPath + ".ru_tmp";
+            try
+            {
+                using (var fs = File.Create(tmpPath))
+                using (var bw = new BinaryWriter(fs))
+                {
+                    uint count = (uint)entries.Count;
+                    bw.Write(0x9186A482U);
+                    bw.Write(1U);
+                    bw.Write(0x20UL);
+                    bw.Write(0x20U);
+                    bw.Write(count);
+                    bw.Write(0x20UL);
+
+                    long dataStart = 0x20L + (long)count * 0x20L;
+                    dataStart = (dataStart + 0x1FL) & ~0x1FL;
+
+                    long curOff = dataStart;
+                    var offsets = new long[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        offsets[i] = curOff;
+                        bw.Write(entries[i].Hash);
+                        bw.Write(entries[i].Flag);
+                        bw.Write(entries[i].Pad);
+                        bw.Write((ulong)entries[i].RawData.Length);
+                        bw.Write((ulong)curOff);
+                        curOff += entries[i].RawData.Length;
+                        curOff = (curOff + 0x1FL) & ~0x1FL;
+                    }
+
+                    while (fs.Position < dataStart) bw.Write((byte)0);
+
+                    byte[] padBuf = new byte[32];
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (fs.Position != offsets[i])
+                            throw new InvalidOperationException("Ошибка выравнивания смещений архива.");
+                        bw.Write(entries[i].RawData);
+                        long rem = fs.Position & 0x1FL;
+                        if (rem != 0)
+                            bw.Write(padBuf, 0, (int)(0x20L - rem));
+                    }
+                }
+
+                if (File.Exists(targetPath)) File.Delete(targetPath);
+                File.Move(tmpPath, targetPath);
+            }
+            catch
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try { File.Delete(tmpPath); } catch { }
+                }
+                throw;
+            }
+        }
+
+        private static string ReadCStr(byte[] b, int off)
+        {
+            if (off < 0 || off >= b.Length) return "";
+            int e = off;
+            while (e < b.Length && b[e] != 0) e++;
+            return Encoding.UTF8.GetString(b, off, e - off);
+        }
+
+        private static List<Tuple<string, string, string>> DiscoverTables(Dictionary<ulong, ArcEntry> map, Aot3Crypto crypto)
+        {
+            var result = new List<Tuple<string, string, string>>();
+            var seen = new HashSet<string>();
+
+            foreach (var sf in StringTypeFiles)
+            {
+                string cat = Path.GetFileNameWithoutExtension(sf).Replace("StringType_", "");
+                ArcEntry ae;
+                if (!map.TryGetValue(Aot3Crypto.HashPath("./asset/bulk/" + sf), out ae)) continue;
+
+                byte[] d = crypto.Decrypt(ae.RawData);
+                int n = BitConverter.ToInt32(d, 0);
+                if (n < 0 || n > 10000)
+                    throw new InvalidDataException("Не удалось расшифровать StringType (возможно, обновился AOT3.exe).");
+
+                for (int i = 0; i < n; i++)
+                {
+                    int eo = 16 + i * 24;
+                    if (eo + 24 > d.Length) break;
+                    string dirStr = ReadCStr(d, eo + 8 + BitConverter.ToInt32(d, eo + 8));
+                    string fnStr = ReadCStr(d, eo + 12 + BitConverter.ToInt32(d, eo + 12));
+                    string key = dirStr + "|" + fnStr;
+                    if (seen.Contains(key)) continue;
+
+                    if (map.ContainsKey(Aot3Crypto.HashPath("./asset/bulk/" + dirStr + "ENG/" + fnStr)) &&
+                        map.ContainsKey(Aot3Crypto.HashPath("./asset/bulk/" + dirStr + "FRA/" + fnStr)))
+                    {
+                        seen.Add(key);
+                        result.Add(Tuple.Create(cat, dirStr, fnStr));
+                    }
+                }
+            }
+
+            if (result.Count < 700)
+                throw new InvalidDataException("Найдено слишком мало таблиц текста (" + result.Count + "). Проверьте версию AOT3.exe.");
+
+            return result;
+        }
+
+        public static PatchResult Install(string gameDir, string externalTranslationsDir, Action<int> reportProgress, Action<string> log)
+        {
+            if (!IsValidGameDir(gameDir))
+                throw new DirectoryNotFoundException("В указанной папке не найдены AOT3.exe, data1.arc или data4.arc.");
+            if (IsGameRunning())
+                throw new InvalidOperationException("Игра AOT3 сейчас запущена! Пожалуйста, закройте игру перед установкой.");
+
+            Action<int> prog = p => { if (reportProgress != null) reportProgress(p); };
+            Action<string> info = m => { if (log != null) log(m); };
+
+            string exePath = Path.Combine(gameDir, "AOT3.exe");
+            string data1Path = Path.Combine(gameDir, @"asset\archive\data1.arc");
+            string data4Path = Path.Combine(gameDir, @"asset\archive\data4.arc");
+            string bak1Path = data1Path + ".bak";
+            string bak4Path = data4Path + ".bak";
+
+            prog(5);
+            info("Чтение параметров шифрования из AOT3.exe...");
+            var crypto = new Aot3Crypto(exePath);
+
+            prog(10);
+            var translations = LoadTranslations(externalTranslationsDir, info);
+            if (translations.Count < 700)
+                throw new InvalidDataException("Неполный пакет переводов: найдено " + translations.Count + " файлов.");
+
+            var result = new PatchResult();
+
+            // Verify decryption works BEFORE creating backups or touching any files
+            prog(15);
+            string src1 = File.Exists(bak1Path) ? bak1Path : data1Path;
+            string src4 = File.Exists(bak4Path) ? bak4Path : data4Path;
+
+            info("Чтение " + Path.GetFileName(src1) + "...");
+            var entries1 = ReadArc(src1);
+            var map1 = new Dictionary<ulong, ArcEntry>(entries1.Count);
+            foreach (var e in entries1) map1[e.Hash] = e;
+
+            var tables = DiscoverTables(map1, crypto);
+            info("Проверено таблиц в data1.arc: " + tables.Count);
+
+            // Create pristine backups if they do not exist yet
+            prog(25);
+            if (!File.Exists(bak1Path) && !File.Exists(bak4Path))
+            {
+                // Check if current data1 is already patched without a backup
+                bool alreadyPatched = false;
+                ArcEntry tmt;
+                if (map1.TryGetValue(Aot3Crypto.HashPath("./asset/bulk/text_data/ENG/TitleMenuText.bin"), out tmt))
+                {
+                    var tbCheck = TextBin.Parse(crypto.Decrypt(tmt.RawData));
+                    if (tbCheck.Entries.Count > 51 && tbCheck.Entries[51].Text == "Русский")
+                        alreadyPatched = true;
+                }
+
+                if (alreadyPatched)
+                {
+                    info("Внимание: русификатор уже был установлен без бэкапа — обновляю поверх текущих архивов.");
+                }
+                else
+                {
+                    info("Создание резервных копий data1.arc.bak и data4.arc.bak...");
+                    File.Copy(data1Path, bak1Path, false);
+                    File.Copy(data4Path, bak4Path, false);
+                    result.BackupCreated = true;
+                }
+            }
+            else if (File.Exists(bak1Path) && File.Exists(bak4Path))
+            {
+                info("Используются существующие резервные копии (.bak) для чистой установки.");
+                result.UsedExistingBackup = true;
+            }
+            else
+            {
+                throw new InvalidOperationException("Найден только один из файлов бэкапа (.bak). Проверьте целостность файлов игры в Steam.");
+            }
+
+            // Patch data1.arc
+            prog(35);
+            info("Патчинг текстов в data1.arc...");
+            for (int tIdx = 0; tIdx < tables.Count; tIdx++)
+            {
+                var t = tables[tIdx];
+                string cat = t.Item1, dirStr = t.Item2, fnStr = t.Item3;
+                string relKey = cat + "/" + Path.GetFileNameWithoutExtension(fnStr) + ".tsv";
+                Dictionary<int, string> overrides;
+                if (!translations.TryGetValue(relKey, out overrides) || overrides.Count == 0) continue;
+
+                string fraPath = "./asset/bulk/" + dirStr + "FRA/" + fnStr;
+                var fraEntry = map1[Aot3Crypto.HashPath(fraPath)];
+                var tb = TextBin.Parse(crypto.Decrypt(fraEntry.RawData));
+
+                foreach (var kv in overrides)
+                {
+                    if (kv.Key >= 0 && kv.Key < tb.Entries.Count)
+                    {
+                        tb.Entries[kv.Key].Text = kv.Value;
+                        result.Data1StringsPatched++;
+                    }
+                }
+
+                byte[] built = tb.Build();
+                TextBin.Parse(built); // sanity round-trip check
+                fraEntry.RawData = crypto.Encrypt(built);
+                result.Data1FilesPatched++;
+
+                if ((tIdx & 63) == 0)
+                    prog(35 + (int)(35.0 * tIdx / tables.Count));
+            }
+
+            // Rename "Français" -> "Русский" across all 9 languages in data1.arc
+            int renamed1 = 0;
+            foreach (var lg in AllLangs)
+            {
+                ArcEntry ae;
+                if (!map1.TryGetValue(Aot3Crypto.HashPath("./asset/bulk/text_data/" + lg + "/TitleMenuText.bin"), out ae))
+                    continue;
+                var tb = TextBin.Parse(crypto.Decrypt(ae.RawData));
+                if (tb.Entries.Count > 51 && tb.Entries[51].Text == "Français")
+                {
+                    tb.Entries[51].Text = "Русский";
+                    ae.RawData = crypto.Encrypt(tb.Build());
+                    renamed1++;
+                }
+            }
+            info(string.Format("data1.arc: переведено {0} файлов ({1} строк), переименовано меток языка: {2}.",
+                result.Data1FilesPatched, result.Data1StringsPatched, renamed1));
+
+            prog(75);
+            info("Запись data1.arc...");
+            WriteArcAtomic(data1Path, entries1);
+
+            // Patch data4.arc (PC menu & settings overrides)
+            prog(82);
+            info("Патчинг PC-интерфейса в data4.arc...");
+            var entries4 = ReadArc(src4);
+            if (entries4.Count != 72)
+                throw new InvalidDataException("Неожиданное число записей в data4.arc: " + entries4.Count);
+
+            for (int i = 0; i < 8; i++)
+            {
+                string relKey = "PC_DATA4/PC_" + i + ".tsv";
+                Dictionary<int, string> overrides;
+                if (!translations.TryGetValue(relKey, out overrides) || overrides.Count == 0) continue;
+
+                var fraEntry = entries4[16 + i];
+                var tb = TextBin.Parse(crypto.Decrypt(fraEntry.RawData));
+                foreach (var kv in overrides)
+                {
+                    if (kv.Key >= 0 && kv.Key < tb.Entries.Count)
+                    {
+                        tb.Entries[kv.Key].Text = kv.Value;
+                        result.Data4StringsPatched++;
+                    }
+                }
+
+                byte[] built = tb.Build();
+                TextBin.Parse(built);
+                fraEntry.RawData = crypto.Encrypt(built);
+                result.Data4FilesPatched++;
+            }
+
+            int renamed4 = 0;
+            for (int langIdx = 0; langIdx < 9; langIdx++)
+            {
+                var ae = entries4[langIdx * 8 + 4];
+                var tb = TextBin.Parse(crypto.Decrypt(ae.RawData));
+                if (tb.Entries.Count > 51 && tb.Entries[51].Text == "Français")
+                {
+                    tb.Entries[51].Text = "Русский";
+                    ae.RawData = crypto.Encrypt(tb.Build());
+                    renamed4++;
+                }
+            }
+            info(string.Format("data4.arc: переведено {0} файлов ({1} строк), переименовано меток языка: {2}.",
+                result.Data4FilesPatched, result.Data4StringsPatched, renamed4));
+
+            prog(92);
+            info("Запись data4.arc...");
+            WriteArcAtomic(data4Path, entries4);
+
+            prog(100);
+            info("Готово! Русификатор успешно установлен.");
+            return result;
+        }
+
+        public static void Uninstall(string gameDir, Action<int> reportProgress, Action<string> log)
+        {
+            if (!IsValidGameDir(gameDir))
+                throw new DirectoryNotFoundException("Указанная папка не содержит установку AOT3.");
+            if (IsGameRunning())
+                throw new InvalidOperationException("Игра AOT3 сейчас запущена! Пожалуйста, закройте игру перед удалением.");
+
+            string data1Path = Path.Combine(gameDir, @"asset\archive\data1.arc");
+            string data4Path = Path.Combine(gameDir, @"asset\archive\data4.arc");
+            string bak1Path = data1Path + ".bak";
+            string bak4Path = data4Path + ".bak";
+
+            if (!File.Exists(bak1Path) || !File.Exists(bak4Path))
+                throw new FileNotFoundException("Файлы резервных копий (.bak) не найдены. Восстановите оригинальные файлы через «Проверить целостность файлов» в Steam.");
+
+            if (reportProgress != null) reportProgress(20);
+            if (log != null) log("Восстановление оригинального data1.arc...");
+            File.Copy(bak1Path, data1Path, true);
+
+            if (reportProgress != null) reportProgress(70);
+            if (log != null) log("Восстановление оригинального data4.arc...");
+            File.Copy(bak4Path, data4Path, true);
+
+            File.Delete(bak1Path);
+            File.Delete(bak4Path);
+
+            if (reportProgress != null) reportProgress(100);
+            if (log != null) log("Готово! Оригинальные файлы игры полностью восстановлены.");
+        }
+    }
+}
