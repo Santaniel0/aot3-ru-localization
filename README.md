@@ -13,9 +13,9 @@
 
 ## Скриншоты из игры
 
-| Экран загрузки (энциклопедия) | Меню паузы и подсказки клавиш |
-| :---: | :---: |
-| ![Экран загрузки — Леви](screenshots/screenshot_loading_levi.jpg) | ![Меню паузы и подсказки Подтвердить / Назад](screenshots/screenshot_pause_menu.jpg) |
+| Обучение | Диалоги и субтитры в игре | Экран загрузки (энциклопедия) |
+| :---: | :---: | :---: |
+| ![Обучение — Вылазки за Стены](screenshots/screenshot_tutorial_expeditions.jpg) | ![Субтитры в диалоге — Камиль](screenshots/screenshot_subtitles_kamil.jpg) | ![Экран загрузки — Передовые базы](screenshots/screenshot_loading_bases.jpg) |
 
 ---
 
