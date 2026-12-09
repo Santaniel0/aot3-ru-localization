@@ -26,7 +26,7 @@ echo [3/3] Compiling dist\AOT3_RuInstaller.exe...
   /resource:obj\ru_translations.zip,ru_translations.zip ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
   /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
-  src\Aot3Patcher.cs src\InstallerForm.cs
+  src\Aot3Patcher.cs src\Aot3FontPatcher.cs src\InstallerForm.cs
 if errorlevel 1 exit /b 1
 
 echo.

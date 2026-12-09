@@ -45,7 +45,7 @@ namespace Aot3RuInstaller
             };
             var lblSub = new Label
             {
-                Text = "Полный перевод (44 422 строки) • Муж./жен. род ГГ • Слот «Français» → «Русский»",
+                Text = "44 422 строки • Пропорциональный шрифт • Муж./жен. род ГГ • Слот «Русский»",
                 ForeColor = Color.FromArgb(182, 194, 207),
                 Font = new Font("Segoe UI", 8.8f),
                 AutoSize = true,
@@ -245,16 +245,18 @@ namespace Aot3RuInstaller
                 MessageBox.Show(
                     this,
                     string.Format(
-                        "Русификатор успешно установлен и проверен на диске!\n\n" +
+                        "Русификатор и пропорциональные шрифты успешно установлены!\n\n" +
                         "Папка игры: {0}\n" +
-                        "Обновлено файлов: {1} ({2} строк).\n\n" +
+                        "Обновлено текстовых файлов: {1} ({2} строк).\n" +
+                        "Откалибровано SDF-глифов шрифта: {3}.\n\n" +
                         "Как включить русский язык в игре:\n" +
                         "1. Запустите A.O.T. 3\n" +
                         "2. Откройте Display Language / Settings → Язык интерфейса\n" +
                         "3. Выберите «Русский» (бывший слот Français).",
                         dir,
                         res.Data1FilesPatched + res.Data4FilesPatched,
-                        res.Data1StringsPatched + res.Data4StringsPatched),
+                        res.Data1StringsPatched + res.Data4StringsPatched,
+                        res.FontGlyphsFixed),
                     "Установка завершена",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);

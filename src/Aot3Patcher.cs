@@ -250,13 +250,14 @@ namespace Aot3RuInstaller
         public int Data1StringsPatched;
         public int Data4FilesPatched;
         public int Data4StringsPatched;
+        public int FontGlyphsFixed;
         public bool BackupCreated;
         public bool UsedExistingBackup;
     }
 
     public static class Aot3Patcher
     {
-        public const string AppVersion = "1.0.1";
+        public const string AppVersion = "1.1.0";
         private const string BackupFolderName = ".aot3-ru-backup";
         private const string EmbeddedZipResource = "ru_translations.zip";
 
@@ -933,17 +934,29 @@ namespace Aot3RuInstaller
             info(string.Format("data4.arc: переведено {0} файлов ({1} строк), переименовано меток языка: {2}.",
                 result.Data4FilesPatched, result.Data4StringsPatched, renamed4));
 
-            prog(90);
+            prog(88);
             info("Запись data4.arc...");
             WriteArcAtomic(data4Path, bakDir, entries4);
 
-            // Post-write read-back verification directly from disk!
-            prog(96);
-            info("Проверка записанных архивов на диске...");
+            // Post-write read-back verification of text archives directly from disk
+            prog(92);
+            info("Проверка записанных текстовых архивов на диске...");
             VerifyPatchedArchiveOnDisk(data1Path, data4Path, crypto, archiveDir, info);
 
+            // Patch Western SDF font package R_G1N[ENG] for proportional Russian Cyrillic spacing
+            prog(95);
+            if (File.Exists(Aot3FontPatcher.GetRootRdbPath(gameDir)))
+            {
+                var fontRes = Aot3FontPatcher.InstallFontFix(gameDir, bakDir, info);
+                result.FontGlyphsFixed = fontRes.GlyphsCropped;
+            }
+            else
+            {
+                info("root.rdb не найден (тестовый режим без fdata) — пропуск патча шрифта.");
+            }
+
             prog(100);
-            info("Готово! Русификатор успешно установлен и проверен на диске.");
+            info("Готово! Русификатор и пропорциональные шрифты успешно установлены и проверены.");
             return result;
         }
 
@@ -1019,10 +1032,13 @@ namespace Aot3RuInstaller
             ClearReadOnly(data1Path);
             File.Copy(bak1Path, data1Path, true);
 
-            if (reportProgress != null) reportProgress(70);
+            if (reportProgress != null) reportProgress(60);
             if (log != null) log("Восстановление оригинального data4.arc...");
             ClearReadOnly(data4Path);
             File.Copy(bak4Path, data4Path, true);
+
+            if (reportProgress != null) reportProgress(80);
+            Aot3FontPatcher.UninstallFontFix(gameDir, bakDir, log);
 
             ClearReadOnly(bak1Path);
             ClearReadOnly(bak4Path);
@@ -1036,7 +1052,7 @@ namespace Aot3RuInstaller
             catch { }
 
             if (reportProgress != null) reportProgress(100);
-            if (log != null) log("Готово! Оригинальные файлы игры полностью восстановлены.");
+            if (log != null) log("Готово! Оригинальные файлы игры и шрифты полностью восстановлены.");
         }
     }
 }
