@@ -34,19 +34,24 @@ namespace Aot3RuInstaller
         private static readonly string CyrillicUpper = "ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
         private static readonly string CyrillicLower = "абвгдежзийклмнопрстуфхцчшщъыьэюяё";
 
+        private static string GetReleaseDir(string gameDir)
+        {
+            return Path.Combine(gameDir, "asset", "fdata", "release");
+        }
+
         public static string GetExternalFontPath(string gameDir)
         {
-            return Path.Combine(gameDir, @"asset\fdata\release\data\e9\0x741774e9.file");
+            return Path.Combine(GetReleaseDir(gameDir), "data", "e9", "0x741774e9.file");
         }
 
         public static string GetRootRdbPath(string gameDir)
         {
-            return Path.Combine(gameDir, @"asset\fdata\release\root.rdb");
+            return Path.Combine(GetReleaseDir(gameDir), "root.rdb");
         }
 
         public static string GetRootRdxPath(string gameDir)
         {
-            return Path.Combine(gameDir, @"asset\fdata\release\root.rdx");
+            return Path.Combine(GetReleaseDir(gameDir), "root.rdx");
         }
 
         private sealed class RdbEntryInfo
@@ -113,12 +118,12 @@ namespace Aot3RuInstaller
                 pos += step;
             }
 
-            throw new InvalidDataException("Запись западного шрифта R_G1N[ENG] (0x741774E9) не найдена в root.rdb.");
+            return null;
         }
 
         private static string ResolveFdataPath(string gameDir, ushort rdxIndex)
         {
-            string releaseDir = Path.Combine(gameDir, @"asset\fdata\release");
+            string releaseDir = GetReleaseDir(gameDir);
             string rdxPath = GetRootRdxPath(gameDir);
             if (File.Exists(rdxPath))
             {
@@ -402,21 +407,65 @@ namespace Aot3RuInstaller
                 File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
         }
 
-        public static FontPatchResult InstallFontFix(string gameDir, string bakDir, Action<string> log)
+        /// <summary>Everything needed to apply the font fix, computed without writing to the game folder.</summary>
+        public sealed class FontPlan
+        {
+            public int GlyphsCropped;
+            internal byte[] G1n;
+            internal uint Unk30;
+            internal byte[] OriginalRdb;  // null if root.rdb is already patched and has no backup
+            internal byte[] PatchedRdb;
+            internal long EntryOffset;
+        }
+
+        private static byte[] WithExternalFont(byte[] rdb, long entryOffset, ulong fileSize)
+        {
+            // Only fileSize and the 4-byte Flags field (0x00420000 -> 0x00010000) change
+            byte[] patched = (byte[])rdb.Clone();
+            Buffer.BlockCopy(BitConverter.GetBytes(fileSize), 0, patched, (int)entryOffset + 0x18, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(FlagExternalUncompressed), 0, patched, (int)entryOffset + 0x2C, 4);
+            return patched;
+        }
+
+        private static bool BytesEqual(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Returns the original root.rdb. After a game update the file on disk is a new original and the
+        /// backup is stale: restoring it would point the engine at wrong offsets for every resource.
+        /// Returns null if the file is patched and there is no backup.
+        /// </summary>
+        private static byte[] ResolveOriginalRdb(byte[] current, string rdbBakPath)
+        {
+            var entry = FindRdbEntry(current, WesternG1nFileKtid, G1nTypeInfoKtid);
+            if (entry == null || entry.Flags != FlagExternalUncompressed) return current;
+            if (!File.Exists(rdbBakPath)) return null;
+
+            byte[] backup = File.ReadAllBytes(rdbBakPath);
+            if (backup.Length == current.Length &&
+                BytesEqual(WithExternalFont(backup, entry.Offset, entry.FileSize), current))
+                return backup;
+            throw new InvalidDataException(
+                "root.rdb изменён, а его резервная копия — от другой версии игры. " +
+                "Выполните «Проверить целостность файлов игры» в Steam и запустите установщик снова.");
+        }
+
+        public static FontPlan PrepareFontFix(string gameDir, string bakDir, Action<string> log)
         {
             Action<string> info = m => { if (log != null) log(m); };
-            string rdbPath = GetRootRdbPath(gameDir);
-            if (!File.Exists(rdbPath))
-                throw new FileNotFoundException("Файл root.rdb не найден — невозможно применить фикс шрифта.", rdbPath);
+            byte[] current = File.ReadAllBytes(GetRootRdbPath(gameDir));
+            byte[] original = ResolveOriginalRdb(current, Path.Combine(bakDir, "root.rdb.bak"));
+            if (original == null)
+                info("Внимание: root.rdb уже содержит флаг внешнего шрифта без бэкапа — обновляю файл шрифта.");
+            byte[] rdb = original ?? current;
 
-            Directory.CreateDirectory(bakDir);
-            string rdbBakPath = Path.Combine(bakDir, "root.rdb.bak");
-            bool bakCreated = false;
-
-            string rdbSourcePath = File.Exists(rdbBakPath) ? rdbBakPath : rdbPath;
-            byte[] rdb = File.ReadAllBytes(rdbSourcePath);
             var entry = FindRdbEntry(rdb, WesternG1nFileKtid, G1nTypeInfoKtid);
-
+            if (entry == null)
+                throw new InvalidDataException("Запись западного шрифта R_G1N[ENG] (0x741774E9) не найдена в root.rdb.");
             if (!entry.HasFdataLocation)
                 throw new InvalidDataException("В записи 0x741774E9 файла root.rdb отсутствуют координаты .fdata.");
 
@@ -425,47 +474,47 @@ namespace Aot3RuInstaller
                 throw new FileNotFoundException("Контейнер шрифтов не найден: " + fdataPath, fdataPath);
 
             info("Распаковка западного SDF-шрифта R_G1N[ENG] из " + Path.GetFileName(fdataPath) + "...");
-            uint origUnk30;
-            byte[] g1n = ReadAndDecompressIdrk(fdataPath, entry.FdataOffset, out origUnk30);
+            var plan = new FontPlan { OriginalRdb = original, EntryOffset = entry.Offset };
+            plan.G1n = ReadAndDecompressIdrk(fdataPath, entry.FdataOffset, out plan.Unk30);
 
             info("Коррекция межбуквенных интервалов кириллицы (Face 0 и Face 2)...");
-            int cropped = PatchWesternG1nMetrics(g1n);
-            if (cropped < 130)
-                throw new InvalidOperationException("Ожидалось исправление >= 130 глифов кириллицы, исправлено: " + cropped);
+            plan.GlyphsCropped = PatchWesternG1nMetrics(plan.G1n);
+            if (plan.GlyphsCropped < 130)
+                throw new InvalidOperationException("Ожидалось исправление >= 130 глифов кириллицы, исправлено: " + plan.GlyphsCropped);
 
-            if (!File.Exists(rdbBakPath))
+            plan.PatchedRdb = WithExternalFont(rdb, entry.Offset, (ulong)plan.G1n.Length);
+            return plan;
+        }
+
+        public static FontPatchResult InstallFontFix(string gameDir, string bakDir, Action<string> log)
+        {
+            Action<string> info = m => { if (log != null) log(m); };
+            string rdbPath = GetRootRdbPath(gameDir);
+            string extFilePath = GetExternalFontPath(gameDir);
+            var plan = PrepareFontFix(gameDir, bakDir, log);
+
+            if (plan.OriginalRdb != null)
             {
-                if (entry.Flags == FlagExternalUncompressed)
-                    info("Внимание: root.rdb уже содержит флаг внешнего шрифта без бэкапа — обновляю файл шрифта.");
-                else
-                {
-                    info("Создание резервной копии root.rdb.bak...");
-                    File.Copy(rdbPath, rdbBakPath, false);
-                    bakCreated = true;
-                }
+                info("Создание резервной копии root.rdb.bak...");
+                WriteBytesAtomic(Path.Combine(bakDir, "root.rdb.bak"), bakDir, plan.OriginalRdb);
             }
 
-            string extFilePath = GetExternalFontPath(gameDir);
             info("Запись исправленного шрифта: asset\\fdata\\release\\data\\e9\\0x741774e9.file...");
-            WriteExternalIdrkAtomic(extFilePath, bakDir, g1n, origUnk30);
-
-            // Patch ONLY the 4-byte Flags field (0x00420000 -> 0x00010000) and fileSize (unchanged) in root.rdb
-            Buffer.BlockCopy(BitConverter.GetBytes((ulong)g1n.Length), 0, rdb, (int)entry.Offset + 0x18, 8);
-            Buffer.BlockCopy(BitConverter.GetBytes(FlagExternalUncompressed), 0, rdb, (int)entry.Offset + 0x2C, 4);
+            WriteExternalIdrkAtomic(extFilePath, bakDir, plan.G1n, plan.Unk30);
 
             info("Обновление флага шрифта в root.rdb...");
-            WriteBytesAtomic(rdbPath, bakDir, rdb);
+            WriteBytesAtomic(rdbPath, bakDir, plan.PatchedRdb);
 
             // Post-write read-back verification directly from disk
             VerifyFontFixOnDisk(gameDir);
-            info(string.Format("Шрифт исправлен и проверен на диске: откалибровано {0} SDF-глифов.", cropped));
+            info(string.Format("Шрифт исправлен и проверен на диске: откалибровано {0} SDF-глифов.", plan.GlyphsCropped));
 
             return new FontPatchResult
             {
-                GlyphsCropped = cropped,
-                RdbEntryOffset = entry.Offset,
+                GlyphsCropped = plan.GlyphsCropped,
+                RdbEntryOffset = plan.EntryOffset,
                 ExternalFilePath = extFilePath,
-                RootRdbBackupCreated = bakCreated
+                RootRdbBackupCreated = plan.OriginalRdb != null
             };
         }
 
@@ -478,7 +527,7 @@ namespace Aot3RuInstaller
 
             byte[] rdb = File.ReadAllBytes(rdbPath);
             var entry = FindRdbEntry(rdb, WesternG1nFileKtid, G1nTypeInfoKtid);
-            if (entry.Flags != FlagExternalUncompressed)
+            if (entry == null || entry.Flags != FlagExternalUncompressed)
                 throw new IOException("Проверка шрифта не прошла: в root.rdb не сохранился флаг 0x00010000.");
 
             byte[] ext = File.ReadAllBytes(extFilePath);
@@ -504,6 +553,14 @@ namespace Aot3RuInstaller
                 throw new IOException(string.Format("Проверка шрифта не прошла: ширина 'С' осталась неверной (F0={0}, F2={1}).", wC0, wC2));
         }
 
+        /// <summary>Throws if root.rdb is patched and its backup belongs to another game version.</summary>
+        public static void EnsureCanUninstall(string gameDir, string bakDir)
+        {
+            string bak = Path.Combine(bakDir, "root.rdb.bak");
+            if (File.Exists(bak) && File.Exists(GetRootRdbPath(gameDir)))
+                ResolveOriginalRdb(File.ReadAllBytes(GetRootRdbPath(gameDir)), bak);
+        }
+
         public static void UninstallFontFix(string gameDir, string bakDir, Action<string> log)
         {
             Action<string> info = m => { if (log != null) log(m); };
@@ -513,9 +570,21 @@ namespace Aot3RuInstaller
 
             if (File.Exists(rdbBakPath))
             {
-                info("Восстановление оригинального root.rdb...");
-                ClearReadOnly(rdbPath);
-                File.Copy(rdbBakPath, rdbPath, true);
+                if (File.Exists(rdbPath))
+                {
+                    byte[] current = File.ReadAllBytes(rdbPath);
+                    byte[] original = ResolveOriginalRdb(current, rdbBakPath);
+                    if (!BytesEqual(original, current))
+                    {
+                        info("Восстановление оригинального root.rdb...");
+                        WriteBytesAtomic(rdbPath, bakDir, original);
+                    }
+                }
+                else
+                {
+                    info("Файл root.rdb отсутствует — восстанавливаю из резервной копии...");
+                    WriteBytesAtomic(rdbPath, bakDir, File.ReadAllBytes(rdbBakPath));
+                }
                 ClearReadOnly(rdbBakPath);
                 File.Delete(rdbBakPath);
             }

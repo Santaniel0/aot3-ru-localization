@@ -94,22 +94,14 @@ namespace Aot3LocTests
         public byte[] Iv;
         public byte[] Tail;
 
-        public Crypto(string exePath)
+        public Crypto(string exePath, ArcArchive data1)
         {
-            byte[] exe = File.ReadAllBytes(exePath);
-            Key = new byte[32];
-            for (int w = 0; w < 8; w++)
-            {
-                int o = 0x3F2B3F4 + w * 4;
-                Key[w * 4 + 0] = exe[o + 3];
-                Key[w * 4 + 1] = exe[o + 2];
-                Key[w * 4 + 2] = exe[o + 1];
-                Key[w * 4 + 3] = exe[o + 0];
-            }
-            Iv = new byte[16];
-            Buffer.BlockCopy(exe, 0x362E660, Iv, 0, 16);
-            Tail = new byte[304];
-            Buffer.BlockCopy(exe, 0x362E310, Tail, 0, 304);
+            // Only the constants come from the installer; the cipher below is an independent implementation.
+            var entries = data1.Entries.ConvertAll(e => new Aot3RuInstaller.ArcEntry { Hash = e.Hash, RawData = e.RawData });
+            var found = new Aot3RuInstaller.Aot3Crypto(exePath, entries);
+            Key = found.Key;
+            Iv = found.Iv;
+            Tail = found.Tail;
         }
 
         public byte[] Decrypt(byte[] data)
@@ -392,8 +384,8 @@ namespace Aot3LocTests
                     throw new FileNotFoundException("Required file not found: " + p);
             }
 
-            _crypto = new Crypto(exePath);
             _instData1 = ReadArc(instData1Path);
+            _crypto = new Crypto(exePath, _instData1);
             _instData4 = ReadArc(instData4Path);
             _bakData1 = ReadArc(bakData1Path);
             _bakData4 = ReadArc(bakData4Path);

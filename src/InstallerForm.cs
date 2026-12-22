@@ -245,21 +245,22 @@ namespace Aot3RuInstaller
                 MessageBox.Show(
                     this,
                     string.Format(
-                        "Русификатор и пропорциональные шрифты успешно установлены!\n\n" +
+                        "Русификатор успешно установлен!\n\n" +
                         "Папка игры: {0}\n" +
                         "Обновлено текстовых файлов: {1} ({2} строк).\n" +
                         "Откалибровано SDF-глифов шрифта: {3}.\n\n" +
                         "Как включить русский язык в игре:\n" +
                         "1. Запустите A.O.T. 3\n" +
                         "2. Откройте Display Language / Settings → Язык интерфейса\n" +
-                        "3. Выберите «Русский» (бывший слот Français).",
+                        "3. Выберите «Русский» (бывший слот Français).{4}",
                         dir,
                         res.Data1FilesPatched + res.Data4FilesPatched,
                         res.Data1StringsPatched + res.Data4StringsPatched,
-                        res.FontGlyphsFixed),
+                        res.FontGlyphsFixed,
+                        res.Warnings.Count == 0 ? "" : "\n\nВнимание:\n• " + string.Join("\n• ", res.Warnings.ToArray())),
                     "Установка завершена",
                     MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
+                    res.Warnings.Count == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
             }
             catch (UnauthorizedAccessException)
             {
@@ -383,6 +384,11 @@ namespace Aot3RuInstaller
                     {
                         mode = "install";
                     }
+                    else if (a == "--check")
+                    {
+                        mode = "check";
+                        if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) gameDir = args[++i];
+                    }
                     else if (a == "--uninstall" || a == "-u")
                     {
                         mode = "uninstall";
@@ -415,7 +421,13 @@ namespace Aot3RuInstaller
                     }
                 }
 
-                if (mode == "install")
+                if (mode == "check")
+                {
+                    var res = Aot3Patcher.Check(gameDir, extDir, m => Console.WriteLine(m));
+                    Console.WriteLine(res.Warnings.Count == 0 ? "OK: ready to install." : "OK with warnings: " + res.Warnings.Count);
+                    return 0;
+                }
+                else if (mode == "install")
                 {
                     var res = Aot3Patcher.Install(gameDir, extDir, null, m => Console.WriteLine(m));
                     Console.WriteLine(string.Format("OK: patched {0} files ({1} strings).",
@@ -443,6 +455,7 @@ namespace Aot3RuInstaller
             Console.WriteLine("Usage:");
             Console.WriteLine("  AOT3_RuInstaller.exe                                (launch GUI)");
             Console.WriteLine("  AOT3_RuInstaller.exe --install [gameDir]            (install Russian localization)");
+            Console.WriteLine("  AOT3_RuInstaller.exe --check [gameDir]              (dry run: test compatibility, change nothing)");
             Console.WriteLine("  AOT3_RuInstaller.exe --uninstall [gameDir]          (restore original archives)");
             Console.WriteLine("  AOT3_RuInstaller.exe --install [gameDir] --translations <tsvDir>");
         }

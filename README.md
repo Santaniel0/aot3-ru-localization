@@ -68,6 +68,20 @@ AOT3_RuInstaller.exe --uninstall "/path/to/steamapps/common/AOT3"
 
 ---
 
+## После обновления игры
+
+Steam при обновлении заменяет переведённые файлы оригинальными, поэтому русификатор нужно поставить заново: закройте игру, запустите `AOT3_RuInstaller.exe` (v1.1.1 или новее) и нажмите **«Установить русификатор»**. Удалять старую версию не нужно.
+
+Если после обновления вы уже запускали v1.1.0 или старее, сначала выполните в Steam «Проверить целостность файлов игры»: старый установщик мог вернуть файлы прошлой версии.
+
+Проверить совместимость, ничего не меняя:
+
+```bash
+AOT3_RuInstaller.exe --check "C:\path\to\steamapps\common\AOT3"
+```
+
+---
+
 ## Самостоятельная сборка из исходников
 
 На Windows 10/11 можно собрать установщик вручную — достаточно запустить [`build.bat`](build.bat) (используется встроенный в Windows компилятор `.NET Framework 4.x`, Visual Studio не нужна).
@@ -79,12 +93,14 @@ AOT3_RuInstaller.exe --uninstall "/path/to/steamapps/common/AOT3"
 ```text
 ├── src/
 │   ├── Aot3Patcher.cs       # Чтение/запись Katana Engine .arc и TextBin, автопоиск Steam, бэкап/откат
+│   ├── Aot3KeyFinder.cs     # Поиск ключей архивов в AOT3.exe по содержимому (для любой версии игры)
 │   ├── Aot3FontPatcher.cs   # Патчер пропорциональных интервалов кириллицы в SDF-шрифте R_G1N[ENG] (0x741774E9)
 │   ├── InstallerForm.cs     # WinForms GUI и CLI-интерфейс установщика
 │   └── PackPayload.cs       # Упаковщик translations/ во встроенный zip-ресурс
 ├── translations/            # 10 открытых UTF-8 TSV-файлов по категориям (все 722 таблицы, 44 422 строки)
 ├── tests/
-│   └── Aot3LocTests.cs      # Набор из 10 бинарных тестов целостности
+│   ├── Aot3LocTests.cs      # Набор из 10 бинарных тестов целостности (нужны файлы игры)
+│   └── SyntheticPatchTests.cs # Тесты установки и обновления на синтетической «игре»
 ├── build.bat                # Локальная сборка AOT3_RuInstaller.exe в 1 клик
 ├── GLOSSARY.md              # Глоссарий терминов и правил перевода
 └── CONTRIBUTING.md          # Инструкция по правкам и Pull Request

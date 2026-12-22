@@ -105,56 +105,37 @@ namespace Aot3RuInstaller
 
     public sealed class Aot3Crypto
     {
-        private const int KeyOffset = 0x3F2B3F4;
-        private const int IvOffset = 0x362E660;
-        private const int TailOffset = 0x362E310;
-
         public readonly byte[] Key;
         public readonly byte[] Iv;
         public readonly byte[] Tail;
+        public readonly long KeyOffset;
+        public readonly long IvOffset;
+        public readonly long TailOffset;
 
-        public Aot3Crypto(string exePath)
+        internal Aot3Crypto(byte[] key, byte[] iv, byte[] tail)
         {
-            var fi = new FileInfo(exePath);
-            if (!fi.Exists)
-                throw new FileNotFoundException("Файл AOT3.exe не найден.", exePath);
-            if (fi.Length < KeyOffset + 32)
-                throw new InvalidDataException("Файл AOT3.exe повреждён или имеет неподдерживаемый размер.");
-
-            Key = new byte[32];
-            Iv = new byte[16];
-            Tail = new byte[304];
-
-            using (var fs = File.OpenRead(exePath))
-            {
-                byte[] rawKey = new byte[32];
-                fs.Position = KeyOffset;
-                ReadExact(fs, rawKey, 32);
-                for (int w = 0; w < 8; w++)
-                {
-                    Key[w * 4 + 0] = rawKey[w * 4 + 3];
-                    Key[w * 4 + 1] = rawKey[w * 4 + 2];
-                    Key[w * 4 + 2] = rawKey[w * 4 + 1];
-                    Key[w * 4 + 3] = rawKey[w * 4 + 0];
-                }
-
-                fs.Position = IvOffset;
-                ReadExact(fs, Iv, 16);
-
-                fs.Position = TailOffset;
-                ReadExact(fs, Tail, 304);
-            }
+            Key = key;
+            Iv = iv;
+            Tail = tail;
         }
 
-        private static void ReadExact(Stream s, byte[] buf, int count)
+        /// <param name="data1Entries">Entries of data1.arc, used to recognize the right constants in the exe.</param>
+        public Aot3Crypto(string exePath, List<ArcEntry> data1Entries)
         {
-            int off = 0;
-            while (off < count)
-            {
-                int r = s.Read(buf, off, count - off);
-                if (r <= 0) throw new EndOfStreamException("Unexpected EOF while reading AOT3.exe.");
-                off += r;
-            }
+            var titleHashes = new HashSet<ulong>();
+            foreach (var lang in Aot3Patcher.AllLangs)
+                titleHashes.Add(HashPath("./asset/bulk/text_data/" + lang + "/TitleMenuText.bin"));
+
+            var finder = new Aot3KeyFinder(
+                File.ReadAllBytes(exePath),
+                data1Entries.FindAll(e => titleHashes.Contains(e.Hash)).ConvertAll(e => e.RawData),
+                data1Entries.ConvertAll(e => e.RawData));
+            Key = finder.Key;
+            Iv = finder.Iv;
+            Tail = finder.Tail;
+            KeyOffset = finder.KeyOffset;
+            IvOffset = finder.IvOffset;
+            TailOffset = finder.TailOffset;
         }
 
         public byte[] Decrypt(byte[] data)
@@ -251,13 +232,15 @@ namespace Aot3RuInstaller
         public int Data4FilesPatched;
         public int Data4StringsPatched;
         public int FontGlyphsFixed;
+        public string FontWarning; // null if the font fix was applied
+        public readonly List<string> Warnings = new List<string>();
         public bool BackupCreated;
         public bool UsedExistingBackup;
     }
 
     public static class Aot3Patcher
     {
-        public const string AppVersion = "1.1.0";
+        public const string AppVersion = "1.1.1";
         private const string BackupFolderName = ".aot3-ru-backup";
         private const string EmbeddedZipResource = "ru_translations.zip";
 
@@ -276,7 +259,7 @@ namespace Aot3RuInstaller
             "text_data/Type/Common/StringType_VMES.bin"
         };
 
-        private static readonly string[] AllLangs = {
+        internal static readonly string[] AllLangs = {
             "JPN", "ENG", "FRA", "ITA", "GER", "ESE", "SCH", "TCH", "HAN"
         };
 
@@ -289,8 +272,8 @@ namespace Aot3RuInstaller
         {
             if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return false;
             return File.Exists(Path.Combine(dir, "AOT3.exe"))
-                && File.Exists(Path.Combine(dir, @"asset\archive\data1.arc"))
-                && File.Exists(Path.Combine(dir, @"asset\archive\data4.arc"));
+                && File.Exists(Path.Combine(GetArchiveDir(dir), "data1.arc"))
+                && File.Exists(Path.Combine(GetArchiveDir(dir), "data4.arc"));
         }
 
         public static string GetBackupDir(string gameDir)
@@ -301,12 +284,7 @@ namespace Aot3RuInstaller
         public static bool HasBackup(string gameDir)
         {
             if (string.IsNullOrWhiteSpace(gameDir)) return false;
-            string bakDir = GetBackupDir(gameDir);
-            bool newBak = File.Exists(Path.Combine(bakDir, "data1.arc.bak"))
-                       && File.Exists(Path.Combine(bakDir, "data4.arc.bak"));
-            bool legacyBak = File.Exists(Path.Combine(gameDir, @"asset\archive\data1.arc.bak"))
-                          && File.Exists(Path.Combine(gameDir, @"asset\archive\data4.arc.bak"));
-            return newBak || legacyBak;
+            return FindBackup(gameDir, "data1.arc") != null || FindBackup(gameDir, "data4.arc") != null;
         }
 
         private static string NormalizePath(string p)
@@ -558,40 +536,66 @@ namespace Aot3RuInstaller
             return sb.ToString();
         }
 
+        private const uint ArcMagic = 0x9186A482U;
+
+        private struct ArcTableRow
+        {
+            public ulong Hash;
+            public uint Flag;
+            public uint Pad;
+            public ulong Size;
+            public ulong Offset;
+        }
+
+        private static List<ArcTableRow> ReadArcTable(BinaryReader br, string path)
+        {
+            string name = Path.GetFileName(path);
+            var fs = br.BaseStream;
+            if (fs.Length < 0x20 || br.ReadUInt32() != ArcMagic)
+                throw new InvalidDataException("Неверная сигнатура архива: " + name);
+            uint ver = br.ReadUInt32();
+            if (ver != 1U)
+                throw new InvalidDataException("Неподдерживаемая версия архива " + name + ": " + ver);
+            br.ReadUInt64(); // hdrSz
+            br.ReadUInt32(); // entSz
+            uint count = br.ReadUInt32();
+            ulong tblOff = br.ReadUInt64();
+            if (tblOff > (ulong)fs.Length || count > ((ulong)fs.Length - tblOff) / 0x20)
+                throw new InvalidDataException("Архив повреждён: " + name);
+
+            var rows = new List<ArcTableRow>((int)count);
+            fs.Position = (long)tblOff;
+            for (uint i = 0; i < count; i++)
+            {
+                var row = new ArcTableRow();
+                row.Hash = br.ReadUInt64();
+                row.Flag = br.ReadUInt32();
+                row.Pad = br.ReadUInt32();
+                row.Size = br.ReadUInt64();
+                row.Offset = br.ReadUInt64();
+                rows.Add(row);
+            }
+            return rows;
+        }
+
+        private static List<ulong> ReadArcHashes(string path)
+        {
+            using (var br = new BinaryReader(File.OpenRead(path)))
+                return ReadArcTable(br, path).ConvertAll(r => r.Hash);
+        }
+
         private static List<ArcEntry> ReadArc(string path)
         {
             var list = new List<ArcEntry>();
-            using (var fs = File.OpenRead(path))
-            using (var br = new BinaryReader(fs))
+            using (var br = new BinaryReader(File.OpenRead(path)))
             {
-                uint magic = br.ReadUInt32();
-                if (magic != 0x9186A482U)
-                    throw new InvalidDataException("Неверная сигнатура архива: " + Path.GetFileName(path));
-                uint ver = br.ReadUInt32();
-                if (ver != 1U)
-                    throw new InvalidDataException("Неподдерживаемая версия архива: " + ver);
-                br.ReadUInt64(); // hdrSz
-                br.ReadUInt32(); // entSz
-                uint count = br.ReadUInt32();
-                ulong tblOff = br.ReadUInt64();
-
-                var meta = new List<Tuple<ulong, uint, uint, ulong, ulong>>((int)count);
-                fs.Position = (long)tblOff;
-                for (uint i = 0; i < count; i++)
+                foreach (var row in ReadArcTable(br, path))
                 {
-                    ulong h = br.ReadUInt64();
-                    uint fl = br.ReadUInt32();
-                    uint pd = br.ReadUInt32();
-                    ulong sz = br.ReadUInt64();
-                    ulong off = br.ReadUInt64();
-                    meta.Add(Tuple.Create(h, fl, pd, sz, off));
-                }
-
-                foreach (var m in meta)
-                {
-                    fs.Position = (long)m.Item5;
-                    byte[] raw = br.ReadBytes((int)m.Item4);
-                    list.Add(new ArcEntry { Hash = m.Item1, Flag = m.Item2, Pad = m.Item3, RawData = raw });
+                    br.BaseStream.Position = (long)row.Offset;
+                    byte[] raw = br.ReadBytes((int)row.Size);
+                    if ((ulong)raw.Length != row.Size)
+                        throw new InvalidDataException("Архив обрезан: " + Path.GetFileName(path));
+                    list.Add(new ArcEntry { Hash = row.Hash, Flag = row.Flag, Pad = row.Pad, RawData = raw });
                 }
             }
             return list;
@@ -605,7 +609,26 @@ namespace Aot3RuInstaller
                 File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
         }
 
-        private static void WriteArcAtomic(string targetPath, string tempDir, List<ArcEntry> entries)
+        /// <summary>Moves a finished temporary file over the target.</summary>
+        private static void ReplaceFile(string tmpPath, string targetPath)
+        {
+            ClearReadOnly(targetPath);
+            try
+            {
+                if (File.Exists(targetPath))
+                    File.Replace(tmpPath, targetPath, null, true);
+                else
+                    File.Move(tmpPath, targetPath);
+            }
+            catch (Exception)
+            {
+                if (!File.Exists(tmpPath)) throw;
+                if (File.Exists(targetPath)) File.Delete(targetPath);
+                File.Move(tmpPath, targetPath);
+            }
+        }
+
+        private static void WriteArcAtomic(string targetPath, string tempDir, List<ArcEntry> entries, Action<string> beforeReplace)
         {
             // IMPORTANT: Never create temporary files inside asset\archive\ because AOT3.exe mounts
             // EVERY file matching magic 0x9186A482 in asset\archive\* alphabetically!
@@ -653,21 +676,12 @@ namespace Aot3RuInstaller
                         if (rem != 0)
                             bw.Write(padBuf, 0, (int)(0x20L - rem));
                     }
+                    bw.Flush();
+                    fs.Flush(true);
                 }
 
-                ClearReadOnly(targetPath);
-                try
-                {
-                    if (File.Exists(targetPath))
-                        File.Replace(tmpPath, targetPath, null, true);
-                    else
-                        File.Move(tmpPath, targetPath);
-                }
-                catch (Exception)
-                {
-                    if (File.Exists(targetPath)) File.Delete(targetPath);
-                    File.Move(tmpPath, targetPath);
-                }
+                beforeReplace(tmpPath);
+                ReplaceFile(tmpPath, targetPath);
             }
             catch
             {
@@ -727,282 +741,601 @@ namespace Aot3RuInstaller
             return result;
         }
 
-        public static PatchResult Install(string gameDir, string externalTranslationsDir, Action<int> reportProgress, Action<string> log)
+        // ---- Install / check / uninstall ------------------------------------------------------
+
+        private const string ArchiveSubdir = "asset/archive";
+        private const string StateFileName = "installed.tsv";
+        private const string LanguageLabelOriginal = "Français";
+        private const string LanguageLabelRussian = "Русский";
+        private const int LanguageLabelIndex = 51;
+        private const string VerifyInSteam =
+            "Steam → ПКМ по игре → Свойства → Установленные файлы → «Проверить целостность файлов игры»";
+
+        /// <summary>One .arc file to rewrite. Nothing is written until every plan has been built.</summary>
+        private sealed class ArchivePlan
+        {
+            public string Name;            // "data1.arc"
+            public string TargetPath;
+            public string BackupPath;      // where the backup lives after installation
+            public string ExistingBackup;  // current backup location, null if none
+            public bool CurrentIsOriginal; // the file on disk is unpatched, so it becomes the new backup
+            public List<ArcEntry> Entries;
+        }
+
+        private sealed class InstallPlan
+        {
+            public readonly List<ArchivePlan> Archives = new List<ArchivePlan>();
+            public readonly PatchResult Result = new PatchResult();
+        }
+
+        private static string GetArchiveDir(string gameDir)
+        {
+            return Path.Combine(gameDir, ArchiveSubdir.Replace('/', Path.DirectorySeparatorChar));
+        }
+
+        private static string FindBackup(string gameDir, string arcName)
+        {
+            string bak = Path.Combine(GetBackupDir(gameDir), arcName + ".bak");
+            if (File.Exists(bak)) return bak;
+            string legacy = Path.Combine(GetArchiveDir(gameDir), arcName + ".bak"); // v1.0.0
+            return File.Exists(legacy) ? legacy : null;
+        }
+
+        private static string HashFile(string path)
+        {
+            using (var fs = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "");
+        }
+
+        /// <summary>
+        /// SHA-256 of every archive this installer wrote and of its backup, as "name TAB hash" lines. While an archive is being
+        /// replaced it has two lines, so an interrupted run still recognizes whichever file is on disk.
+        /// </summary>
+        private static List<KeyValuePair<string, string>> LoadState(string gameDir)
+        {
+            var state = new List<KeyValuePair<string, string>>();
+            string path = Path.Combine(GetBackupDir(gameDir), StateFileName);
+            if (!File.Exists(path)) return state;
+            foreach (var line in File.ReadAllLines(path))
+            {
+                string[] f = line.Split('\t');
+                if (f.Length == 2) state.Add(new KeyValuePair<string, string>(f[0], f[1]));
+            }
+            return state;
+        }
+
+        private static void SetState(List<KeyValuePair<string, string>> state, string name, string hash)
+        {
+            state.RemoveAll(kv => kv.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
+            state.Add(new KeyValuePair<string, string>(name, hash));
+        }
+
+        private static bool IsWrittenByUs(string path, List<KeyValuePair<string, string>> state)
+        {
+            string name = Path.GetFileName(path);
+            if (!state.Exists(kv => kv.Key.Equals(name, StringComparison.OrdinalIgnoreCase))) return false;
+            string hash = HashFile(path);
+            return state.Exists(kv => kv.Key.Equals(name, StringComparison.OrdinalIgnoreCase) && kv.Value == hash);
+        }
+
+        private static void SaveState(string gameDir, List<KeyValuePair<string, string>> state)
+        {
+            var lines = new List<string>();
+            foreach (var kv in state) lines.Add(kv.Key + "\t" + kv.Value);
+            File.WriteAllLines(Path.Combine(GetBackupDir(gameDir), StateFileName), lines.ToArray());
+        }
+
+        private static Dictionary<ulong, ArcEntry> MapByHash(List<ArcEntry> entries)
+        {
+            var map = new Dictionary<ulong, ArcEntry>(entries.Count);
+            foreach (var e in entries) map[e.Hash] = e;
+            return map;
+        }
+
+        private static ulong TitleMenuHash(string lang)
+        {
+            return Aot3Crypto.HashPath("./asset/bulk/text_data/" + lang + "/TitleMenuText.bin");
+        }
+
+        private static ulong TableHash(Tuple<string, string, string> table, string lang)
+        {
+            return Aot3Crypto.HashPath("./asset/bulk/" + table.Item2 + lang + "/" + table.Item3);
+        }
+
+        private static int FindLabel(TextBin tb, string label)
+        {
+            if (tb.Entries.Count > LanguageLabelIndex && tb.Entries[LanguageLabelIndex].Text == label)
+                return LanguageLabelIndex;
+            return tb.Entries.FindIndex(e => e.Text == label);
+        }
+
+        private static bool RenameLanguage(ArcEntry entry, Aot3Crypto crypto)
+        {
+            var tb = TextBin.Parse(crypto.Decrypt(entry.RawData));
+            int i = FindLabel(tb, LanguageLabelOriginal);
+            if (i < 0) return FindLabel(tb, LanguageLabelRussian) >= 0;
+            tb.Entries[i].Text = LanguageLabelRussian;
+            entry.RawData = crypto.Encrypt(tb.Build());
+            return true;
+        }
+
+        private static bool HasRussianLabel(ArcEntry entry, Aot3Crypto crypto)
+        {
+            return FindLabel(TextBin.Parse(crypto.Decrypt(entry.RawData)), LanguageLabelRussian) >= 0;
+        }
+
+        /// <summary>data4.arc has no known file names: 9 languages x 8 tables, table 4 being the title menu.</summary>
+        private static bool IsData4LayoutKnown(List<ArcEntry> entries, Aot3Crypto crypto)
+        {
+            if (entries.Count != 72) return false;
+            try
+            {
+                for (int lang = 0; lang < 9; lang++)
+                {
+                    var tb = TextBin.Parse(crypto.Decrypt(entries[lang * 8 + 4].RawData));
+                    if (FindLabel(tb, LanguageLabelOriginal) < 0 && FindLabel(tb, LanguageLabelRussian) < 0) return false;
+                }
+                for (int i = 0; i < 8; i++) TextBin.Parse(crypto.Decrypt(entries[16 + i].RawData));
+                return true;
+            }
+            catch (InvalidDataException) { return false; }
+        }
+
+        private static bool IsData4EntryPatched(int index)
+        {
+            return (index >= 16 && index < 24) || index % 8 == 4;
+        }
+
+        /// <summary>True if two archives differ only in entries the localization rewrites.</summary>
+        private static bool IsSameGameVersion(List<ArcEntry> a, List<ArcEntry> b, Func<int, ulong, bool> isPatchedEntry)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (a[i].Hash != b[i].Hash || a[i].Flag != b[i].Flag || a[i].Pad != b[i].Pad) return false;
+                if (isPatchedEntry(i, a[i].Hash)) continue;
+                if (a[i].RawData.Length != b[i].RawData.Length) return false;
+                for (int k = 0; k < a[i].RawData.Length; k++)
+                    if (a[i].RawData[k] != b[i].RawData[k]) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Decides which file holds the original text. A Steam update replaces patched archives with new
+        /// originals and leaves our backups behind, so an unpatched archive always wins over its backup.
+        /// </summary>
+        private static ArchivePlan ResolveOriginal(string gameDir, string name, List<ArcEntry> current, bool looksPatched,
+            Func<int, ulong, bool> isPatchedEntry, List<KeyValuePair<string, string>> state, Action<string> info)
+        {
+            var plan = new ArchivePlan
+            {
+                Name = name,
+                TargetPath = Path.Combine(GetArchiveDir(gameDir), name),
+                BackupPath = Path.Combine(GetBackupDir(gameDir), name + ".bak"),
+                ExistingBackup = FindBackup(gameDir, name),
+                Entries = current
+            };
+
+            bool writtenByUs = IsWrittenByUs(plan.TargetPath, state);
+            if (!writtenByUs && !looksPatched)
+            {
+                plan.CurrentIsOriginal = true;
+                if (plan.ExistingBackup != null)
+                    info(name + ": файл обновлён игрой — старая резервная копия будет заменена.");
+                return plan;
+            }
+
+            if (plan.ExistingBackup == null)
+            {
+                info("Внимание: " + name + " уже переведён, но резервной копии нет — обновляю поверх.");
+                return plan;
+            }
+
+            var backup = ReadArc(plan.ExistingBackup);
+            bool backupRecorded = writtenByUs && IsWrittenByUs(plan.ExistingBackup, state);
+            if (!backupRecorded && !IsSameGameVersion(current, backup, isPatchedEntry))
+                throw new InvalidDataException(
+                    name + " переведён, но его резервная копия — от другой версии игры. Восстановите файлы: " +
+                    VerifyInSteam + ", затем запустите установщик снова.");
+            plan.Entries = backup;
+            return plan;
+        }
+
+        private static Aot3Crypto CreateCrypto(string gameDir, List<ArcEntry> data1, Action<string> info)
+        {
+            info("Поиск параметров шифрования в AOT3.exe...");
+            var crypto = new Aot3Crypto(Path.Combine(gameDir, "AOT3.exe"), data1);
+            info(string.Format("Ключ 0x{0:X}, IV 0x{1:X}, таблица 0x{2:X}.",
+                crypto.KeyOffset, crypto.IvOffset, crypto.TailOffset));
+            return crypto;
+        }
+
+        /// <summary>Hashes of the entries rewritten in data1.arc and in any archive that overrides it.</summary>
+        private static HashSet<ulong> PatchedHashes(List<Tuple<string, string, string>> tables)
+        {
+            var set = new HashSet<ulong>();
+            foreach (var t in tables) set.Add(TableHash(t, "FRA"));
+            foreach (var lang in AllLangs) set.Add(TitleMenuHash(lang));
+            return set;
+        }
+
+        /// <summary>
+        /// Archives other than data1/data4 that also contain translated tables. The engine mounts
+        /// asset\archive\* alphabetically and later files win, so an update can ship new text this way.
+        /// </summary>
+        private static List<string> FindOverrideArchives(string gameDir, HashSet<ulong> patched, List<string> warnings)
+        {
+            var result = new List<string>();
+            foreach (var path in Directory.GetFiles(GetArchiveDir(gameDir)))
+            {
+                string name = Path.GetFileName(path);
+                if (!name.EndsWith(".arc", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("data1.arc", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("data4.arc", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    if (ReadArcHashes(path).Exists(patched.Contains)) result.Add(name);
+                }
+                catch (InvalidDataException ex)
+                {
+                    warnings.Add("Архив пропущен. " + ex.Message);
+                }
+            }
+            result.Sort(StringComparer.OrdinalIgnoreCase);
+            return result;
+        }
+
+        private static bool LooksPatched(Dictionary<ulong, ArcEntry> map, Aot3Crypto crypto)
+        {
+            foreach (var lang in AllLangs)
+            {
+                ArcEntry e;
+                if (map.TryGetValue(TitleMenuHash(lang), out e) && HasRussianLabel(e, crypto)) return true;
+            }
+            return false;
+        }
+
+        private static int ApplyOverrides(ArcEntry entry, Dictionary<int, string> overrides, Aot3Crypto crypto, out bool layoutChanged)
+        {
+            var tb = TextBin.Parse(crypto.Decrypt(entry.RawData));
+
+            // Translations are keyed by row number and cover exactly the non-empty rows. Any mismatch
+            // means the game update added or removed rows, so text may be missing or shifted.
+            layoutChanged = false;
+            for (int i = 0; i < tb.Entries.Count; i++)
+                layoutChanged |= string.IsNullOrEmpty(tb.Entries[i].Text) == overrides.ContainsKey(i);
+
+            int applied = 0;
+            foreach (var kv in overrides)
+            {
+                if (kv.Key < 0 || kv.Key >= tb.Entries.Count) continue;
+                tb.Entries[kv.Key].Text = kv.Value;
+                applied++;
+            }
+            layoutChanged |= applied != overrides.Count;
+
+
+            byte[] built = tb.Build();
+            TextBin.Parse(built); // sanity round-trip check
+            entry.RawData = crypto.Encrypt(built);
+            return applied;
+        }
+
+        private static void PatchTables(Dictionary<ulong, ArcEntry> map, List<Tuple<string, string, string>> tables,
+            Dictionary<string, Dictionary<int, string>> translations, Aot3Crypto crypto,
+            out int files, out int strings, List<string> changedTables)
+        {
+            files = strings = 0;
+            foreach (var t in tables)
+            {
+                string relKey = t.Item1 + "/" + Path.GetFileNameWithoutExtension(t.Item3) + ".tsv";
+                Dictionary<int, string> overrides;
+                ArcEntry entry;
+                if (!translations.TryGetValue(relKey, out overrides) || overrides.Count == 0) continue;
+                if (!map.TryGetValue(TableHash(t, "FRA"), out entry)) continue;
+
+                bool layoutChanged;
+                strings += ApplyOverrides(entry, overrides, crypto, out layoutChanged);
+                files++;
+                if (layoutChanged && !changedTables.Contains(relKey)) changedTables.Add(relKey);
+            }
+        }
+
+        /// <summary>Builds every patched archive in memory. Reads the game folder, writes nothing.</summary>
+        private static InstallPlan BuildPlan(string gameDir, string externalTranslationsDir, Action<int> prog, Action<string> info)
         {
             if (!IsValidGameDir(gameDir))
                 throw new DirectoryNotFoundException("В указанной папке не найдены AOT3.exe, data1.arc или data4.arc.");
+
+            var plan = new InstallPlan();
+            var res = plan.Result;
+            string archiveDir = GetArchiveDir(gameDir);
+            var state = LoadState(gameDir);
+
+            prog(5);
+            info("Чтение data1.arc...");
+            var current1 = ReadArc(Path.Combine(archiveDir, "data1.arc"));
+            prog(10);
+            var crypto = CreateCrypto(gameDir, current1, info);
+
+            prog(20);
+            var translations = LoadTranslations(externalTranslationsDir, info);
+            if (translations.Count < 700)
+                throw new InvalidDataException("Неполный пакет переводов: найдено " + translations.Count + " файлов.");
+
+            var tables = DiscoverTables(MapByHash(current1), crypto);
+            var patched = PatchedHashes(tables);
+            info("Проверено таблиц в data1.arc: " + tables.Count);
+            var changedTables = new List<string>();
+
+            // data1.arc: all game text
+            prog(30);
+            var arc1 = ResolveOriginal(gameDir, "data1.arc", current1, LooksPatched(MapByHash(current1), crypto),
+                (i, h) => patched.Contains(h), state, info);
+            var map1 = MapByHash(arc1.Entries);
+            PatchTables(map1, tables, translations, crypto, out res.Data1FilesPatched, out res.Data1StringsPatched, changedTables);
+            int renamed = 0;
+            foreach (var lang in AllLangs)
+            {
+                ArcEntry e;
+                if (map1.TryGetValue(TitleMenuHash(lang), out e) && RenameLanguage(e, crypto)) renamed++;
+            }
+            if (renamed == 0)
+                throw new InvalidDataException("В data1.arc не найден пункт языка «Français»: структура меню изменилась. Файлы игры не изменены.");
+            plan.Archives.Add(arc1);
+            info(string.Format("data1.arc: переведено {0} файлов ({1} строк), переименовано меток языка: {2}.",
+                res.Data1FilesPatched, res.Data1StringsPatched, renamed));
+
+            // data4.arc: PC menu & settings overrides
+            prog(55);
+            var current4 = ReadArc(Path.Combine(archiveDir, "data4.arc"));
+            if (IsData4LayoutKnown(current4, crypto))
+            {
+                bool looksPatched = false;
+                for (int lang = 0; lang < 9; lang++)
+                    looksPatched |= HasRussianLabel(current4[lang * 8 + 4], crypto);
+                var arc4 = ResolveOriginal(gameDir, "data4.arc", current4, looksPatched,
+                    (i, h) => IsData4EntryPatched(i), state, info);
+                for (int i = 0; i < 8; i++)
+                {
+                    string relKey = "PC_DATA4/PC_" + i + ".tsv";
+                    Dictionary<int, string> overrides;
+                    if (!translations.TryGetValue(relKey, out overrides) || overrides.Count == 0) continue;
+                    bool layoutChanged;
+                    res.Data4StringsPatched += ApplyOverrides(arc4.Entries[16 + i], overrides, crypto, out layoutChanged);
+                    res.Data4FilesPatched++;
+                    if (layoutChanged) changedTables.Add(relKey);
+                }
+                for (int lang = 0; lang < 9; lang++) RenameLanguage(arc4.Entries[lang * 8 + 4], crypto);
+                plan.Archives.Add(arc4);
+                info(string.Format("data4.arc: переведено {0} файлов ({1} строк).", res.Data4FilesPatched, res.Data4StringsPatched));
+            }
+            else
+            {
+                res.Warnings.Add("Структура data4.arc изменилась (записей: " + current4.Count +
+                    ") — меню и настройки PC-версии останутся без перевода.");
+            }
+
+            prog(65);
+            foreach (var name in FindOverrideArchives(gameDir, patched, res.Warnings))
+            {
+                var current = ReadArc(Path.Combine(archiveDir, name));
+                var arc = ResolveOriginal(gameDir, name, current, LooksPatched(MapByHash(current), crypto),
+                    (i, h) => patched.Contains(h), state, info);
+                var map = MapByHash(arc.Entries);
+                int files, strings;
+                PatchTables(map, tables, translations, crypto, out files, out strings, changedTables);
+                foreach (var lang in AllLangs)
+                {
+                    ArcEntry e;
+                    if (map.TryGetValue(TitleMenuHash(lang), out e)) RenameLanguage(e, crypto);
+                }
+                plan.Archives.Add(arc);
+                info(string.Format("{0}: дополнительный архив с текстом, переведено {1} файлов ({2} строк).", name, files, strings));
+            }
+
+            if (changedTables.Count > 0)
+            {
+                info("Таблицы с несовпадением строк: " + string.Join(", ", changedTables.ToArray()));
+                res.Warnings.Add("Перевод не совпадает со строками игры в таблицах (" + changedTables.Count +
+                    "), часть текста в них может остаться без перевода или оказаться не на своём месте. Список — в журнале.");
+            }
+            prog(70);
+            return plan;
+        }
+
+        private static void ReportWarnings(PatchResult res, Action<string> info)
+        {
+            foreach (var w in res.Warnings) info("ВНИМАНИЕ: " + w);
+        }
+
+        /// <summary>Dry run: does everything Install does except writing.</summary>
+        public static PatchResult Check(string gameDir, string externalTranslationsDir, Action<string> log)
+        {
+            Action<string> info = m => { if (log != null) log(m); };
+            var res = BuildPlan(gameDir, externalTranslationsDir, p => { }, info).Result;
+            if (File.Exists(Aot3FontPatcher.GetRootRdbPath(gameDir)))
+                RunFontStep(res, () => Aot3FontPatcher.PrepareFontFix(gameDir, GetBackupDir(gameDir), info).GlyphsCropped);
+            ReportWarnings(res, info);
+            info("Проверка завершена, файлы игры не изменялись.");
+            return res;
+        }
+
+        public static PatchResult Install(string gameDir, string externalTranslationsDir, Action<int> reportProgress, Action<string> log)
+        {
             if (IsGameRunning())
                 throw new InvalidOperationException("Игра AOT3 сейчас запущена! Пожалуйста, закройте игру перед установкой.");
 
             Action<int> prog = p => { if (reportProgress != null) reportProgress(p); };
             Action<string> info = m => { if (log != null) log(m); };
 
-            string exePath = Path.Combine(gameDir, "AOT3.exe");
-            string archiveDir = Path.Combine(gameDir, @"asset\archive");
-            string data1Path = Path.Combine(archiveDir, "data1.arc");
-            string data4Path = Path.Combine(archiveDir, "data4.arc");
+            var plan = BuildPlan(gameDir, externalTranslationsDir, prog, info);
+            var res = plan.Result;
 
             // CRITICAL: Backups MUST live OUTSIDE asset\archive\ because AOT3.exe enumerates
             // asset\archive\* alphabetically and mounts ANY file with magic 0x9186A482
             // (so data1.arc.bak inside asset\archive\ would silently overwrite patched data1.arc!).
             string bakDir = GetBackupDir(gameDir);
             Directory.CreateDirectory(bakDir);
-            string bak1Path = Path.Combine(bakDir, "data1.arc.bak");
-            string bak4Path = Path.Combine(bakDir, "data4.arc.bak");
-
-            // Auto-migrate legacy v1.0.0 backups out of asset\archive\ if present
-            string legacyBak1 = data1Path + ".bak";
-            string legacyBak4 = data4Path + ".bak";
-            if (File.Exists(legacyBak1))
+            info("Резервные копии: папка " + BackupFolderName + "...");
+            var state = LoadState(gameDir);
+            foreach (var arc in plan.Archives)
             {
-                info("Перенос старого бэкапа data1.arc.bak из asset\\archive\\ в " + BackupFolderName + "...");
-                ClearReadOnly(legacyBak1);
-                if (!File.Exists(bak1Path)) File.Move(legacyBak1, bak1Path);
-                else File.Delete(legacyBak1);
-            }
-            if (File.Exists(legacyBak4))
-            {
-                info("Перенос старого бэкапа data4.arc.bak из asset\\archive\\ в " + BackupFolderName + "...");
-                ClearReadOnly(legacyBak4);
-                if (!File.Exists(bak4Path)) File.Move(legacyBak4, bak4Path);
-                else File.Delete(legacyBak4);
-            }
-            // Clean any stray .ru_tmp files in asset\archive\
-            foreach (var stray in Directory.GetFiles(archiveDir, "*.ru_tmp"))
-            {
-                ClearReadOnly(stray);
-                File.Delete(stray);
-            }
-
-            prog(5);
-            info("Чтение параметров шифрования из AOT3.exe...");
-            var crypto = new Aot3Crypto(exePath);
-
-            prog(10);
-            var translations = LoadTranslations(externalTranslationsDir, info);
-            if (translations.Count < 700)
-                throw new InvalidDataException("Неполный пакет переводов: найдено " + translations.Count + " файлов.");
-
-            var result = new PatchResult();
-
-            // Verify decryption works BEFORE creating backups or touching any files
-            prog(15);
-            string src1 = File.Exists(bak1Path) ? bak1Path : data1Path;
-            string src4 = File.Exists(bak4Path) ? bak4Path : data4Path;
-
-            info("Чтение " + Path.GetFileName(src1) + "...");
-            var entries1 = ReadArc(src1);
-            var map1 = new Dictionary<ulong, ArcEntry>(entries1.Count);
-            foreach (var e in entries1) map1[e.Hash] = e;
-
-            var tables = DiscoverTables(map1, crypto);
-            info("Проверено таблиц в data1.arc: " + tables.Count);
-
-            // Create pristine backups if they do not exist yet
-            prog(25);
-            if (!File.Exists(bak1Path) && !File.Exists(bak4Path))
-            {
-                // Check if current data1 is already patched without a backup
-                bool alreadyPatched = false;
-                ArcEntry tmt;
-                if (map1.TryGetValue(Aot3Crypto.HashPath("./asset/bulk/text_data/ENG/TitleMenuText.bin"), out tmt))
+                if (arc.CurrentIsOriginal)
                 {
-                    var tbCheck = TextBin.Parse(crypto.Decrypt(tmt.RawData));
-                    if (tbCheck.Entries.Count > 51 && tbCheck.Entries[51].Text == "Русский")
-                        alreadyPatched = true;
+                    CopyFileAtomic(arc.TargetPath, arc.BackupPath, bakDir);
+                    res.BackupCreated = true;
                 }
-
-                if (alreadyPatched)
+                else if (arc.ExistingBackup != null)
                 {
-                    info("Внимание: русификатор уже был установлен без бэкапа — обновляю поверх текущих архивов.");
+                    if (arc.ExistingBackup != arc.BackupPath) File.Move(arc.ExistingBackup, arc.BackupPath);
+                    res.UsedExistingBackup = true;
                 }
-                else
+                if (File.Exists(arc.BackupPath))
+                    SetState(state, Path.GetFileName(arc.BackupPath), HashFile(arc.BackupPath));
+            }
+            SaveState(gameDir, state);
+            RemoveStrayFiles(GetArchiveDir(gameDir));
+
+            for (int i = 0; i < plan.Archives.Count; i++)
+            {
+                var arc = plan.Archives[i];
+                prog(75 + 15 * i / plan.Archives.Count);
+                info("Запись " + arc.Name + "...");
+                WriteArcAtomic(arc.TargetPath, bakDir, arc.Entries, tmp =>
                 {
-                    info("Создание резервных копий в папке " + BackupFolderName + "...");
-                    File.Copy(data1Path, bak1Path, false);
-                    File.Copy(data4Path, bak4Path, false);
-                    result.BackupCreated = true;
-                }
+                    state.Add(new KeyValuePair<string, string>(arc.Name, HashFile(tmp)));
+                    SaveState(gameDir, state);
+                });
+                if (!IsSameGameVersion(ReadArc(arc.TargetPath), arc.Entries, (n, h) => false))
+                    throw new IOException("Проверка на диске не прошла: " + arc.Name + " записан неверно (возможно, антивирус заблокировал запись).");
+                SetState(state, arc.Name, state[state.Count - 1].Value);
+                SaveState(gameDir, state);
             }
-            else if (File.Exists(bak1Path) && File.Exists(bak4Path))
-            {
-                info("Используются существующие резервные копии (.bak) для чистой установки.");
-                result.UsedExistingBackup = true;
-            }
-            else
-            {
-                throw new InvalidOperationException("Найден только один из файлов бэкапа (.bak). Проверьте целостность файлов игры в Steam.");
-            }
-
-            // Patch data1.arc
-            prog(35);
-            info("Патчинг текстов в data1.arc...");
-            for (int tIdx = 0; tIdx < tables.Count; tIdx++)
-            {
-                var t = tables[tIdx];
-                string cat = t.Item1, dirStr = t.Item2, fnStr = t.Item3;
-                string relKey = cat + "/" + Path.GetFileNameWithoutExtension(fnStr) + ".tsv";
-                Dictionary<int, string> overrides;
-                if (!translations.TryGetValue(relKey, out overrides) || overrides.Count == 0) continue;
-
-                string fraPath = "./asset/bulk/" + dirStr + "FRA/" + fnStr;
-                var fraEntry = map1[Aot3Crypto.HashPath(fraPath)];
-                var tb = TextBin.Parse(crypto.Decrypt(fraEntry.RawData));
-
-                foreach (var kv in overrides)
-                {
-                    if (kv.Key >= 0 && kv.Key < tb.Entries.Count)
-                    {
-                        tb.Entries[kv.Key].Text = kv.Value;
-                        result.Data1StringsPatched++;
-                    }
-                }
-
-                byte[] built = tb.Build();
-                TextBin.Parse(built); // sanity round-trip check
-                fraEntry.RawData = crypto.Encrypt(built);
-                result.Data1FilesPatched++;
-
-                if ((tIdx & 63) == 0)
-                    prog(35 + (int)(35.0 * tIdx / tables.Count));
-            }
-
-            // Rename "Français" -> "Русский" across all 9 languages in data1.arc
-            int renamed1 = 0;
-            foreach (var lg in AllLangs)
-            {
-                ArcEntry ae;
-                if (!map1.TryGetValue(Aot3Crypto.HashPath("./asset/bulk/text_data/" + lg + "/TitleMenuText.bin"), out ae))
-                    continue;
-                var tb = TextBin.Parse(crypto.Decrypt(ae.RawData));
-                if (tb.Entries.Count > 51 && tb.Entries[51].Text == "Français")
-                {
-                    tb.Entries[51].Text = "Русский";
-                    ae.RawData = crypto.Encrypt(tb.Build());
-                    renamed1++;
-                }
-            }
-            info(string.Format("data1.arc: переведено {0} файлов ({1} строк), переименовано меток языка: {2}.",
-                result.Data1FilesPatched, result.Data1StringsPatched, renamed1));
-
-            prog(75);
-            info("Запись data1.arc...");
-            WriteArcAtomic(data1Path, bakDir, entries1);
-
-            // Patch data4.arc (PC menu & settings overrides)
-            prog(82);
-            info("Патчинг PC-интерфейса в data4.arc...");
-            var entries4 = ReadArc(src4);
-            if (entries4.Count != 72)
-                throw new InvalidDataException("Неожиданное число записей в data4.arc: " + entries4.Count);
-
-            for (int i = 0; i < 8; i++)
-            {
-                string relKey = "PC_DATA4/PC_" + i + ".tsv";
-                Dictionary<int, string> overrides;
-                if (!translations.TryGetValue(relKey, out overrides) || overrides.Count == 0) continue;
-
-                var fraEntry = entries4[16 + i];
-                var tb = TextBin.Parse(crypto.Decrypt(fraEntry.RawData));
-                foreach (var kv in overrides)
-                {
-                    if (kv.Key >= 0 && kv.Key < tb.Entries.Count)
-                    {
-                        tb.Entries[kv.Key].Text = kv.Value;
-                        result.Data4StringsPatched++;
-                    }
-                }
-
-                byte[] built = tb.Build();
-                TextBin.Parse(built);
-                fraEntry.RawData = crypto.Encrypt(built);
-                result.Data4FilesPatched++;
-            }
-
-            int renamed4 = 0;
-            for (int langIdx = 0; langIdx < 9; langIdx++)
-            {
-                var ae = entries4[langIdx * 8 + 4];
-                var tb = TextBin.Parse(crypto.Decrypt(ae.RawData));
-                if (tb.Entries.Count > 51 && tb.Entries[51].Text == "Français")
-                {
-                    tb.Entries[51].Text = "Русский";
-                    ae.RawData = crypto.Encrypt(tb.Build());
-                    renamed4++;
-                }
-            }
-            info(string.Format("data4.arc: переведено {0} файлов ({1} строк), переименовано меток языка: {2}.",
-                result.Data4FilesPatched, result.Data4StringsPatched, renamed4));
-
-            prog(88);
-            info("Запись data4.arc...");
-            WriteArcAtomic(data4Path, bakDir, entries4);
-
-            // Post-write read-back verification of text archives directly from disk
-            prog(92);
-            info("Проверка записанных текстовых архивов на диске...");
-            VerifyPatchedArchiveOnDisk(data1Path, data4Path, crypto, archiveDir, info);
+            WarnAboutForeignArchives(GetArchiveDir(gameDir), info);
 
             // Patch Western SDF font package R_G1N[ENG] for proportional Russian Cyrillic spacing
-            prog(95);
+            prog(92);
             if (File.Exists(Aot3FontPatcher.GetRootRdbPath(gameDir)))
-            {
-                var fontRes = Aot3FontPatcher.InstallFontFix(gameDir, bakDir, info);
-                result.FontGlyphsFixed = fontRes.GlyphsCropped;
-            }
+                RunFontStep(res, () => Aot3FontPatcher.InstallFontFix(gameDir, bakDir, info).GlyphsCropped);
             else
-            {
                 info("root.rdb не найден (тестовый режим без fdata) — пропуск патча шрифта.");
-            }
 
             prog(100);
-            info("Готово! Русификатор и пропорциональные шрифты успешно установлены и проверены.");
-            return result;
+            ReportWarnings(res, info);
+            info("Готово! Перевод установлен и проверен на диске.");
+            return res;
         }
 
-        private static void VerifyPatchedArchiveOnDisk(string data1Path, string data4Path, Aot3Crypto crypto, string archiveDir, Action<string> info)
+        /// <summary>The font fix is cosmetic: if it cannot be applied, report that and keep the translation.</summary>
+        private static void RunFontStep(PatchResult res, Func<int> step)
         {
-            // Ensure NO extra files with Katana .arc magic exist in asset\archive\ that could override data1/data4
-            var expectedArcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            try
             {
-                "data0.arc", "data1.arc", "data2.arc", "data3.arc", "data4.arc"
-            };
-            foreach (var f in Directory.GetFiles(archiveDir))
-            {
-                string fn = Path.GetFileName(f);
-                if (!expectedArcs.Contains(fn))
-                {
-                    // Check if file has .arc magic 0x9186A482
-                    try
-                    {
-                        using (var fs = File.OpenRead(f))
-                        if (fs.Length >= 4)
-                        {
-                            byte[] hdr = new byte[4];
-                            fs.Read(hdr, 0, 4);
-                            if (BitConverter.ToUInt32(hdr, 0) == 0x9186A482U)
-                                info("ВНИМАНИЕ: в asset\\archive\\ найден посторонний архив '" + fn + "' — движок может загрузить его поверх перевода!");
-                        }
-                    }
-                    catch { }
-                }
+                res.FontGlyphsFixed = step();
             }
+            catch (UnauthorizedAccessException) { throw; } // the UI offers a restart as administrator
+            catch (Exception ex)
+            {
+                res.FontWarning = ex.Message;
+                res.Warnings.Add("Шрифт не исправлен, буквы будут с широкими интервалами: " + ex.Message);
+            }
+        }
 
-            // Re-read data1.arc ENG TitleMenuText[51] and FRA TitleMenuText[57]
-            var d1 = ReadArc(data1Path);
-            var map1 = new Dictionary<ulong, ArcEntry>(d1.Count);
-            foreach (var e in d1) map1[e.Hash] = e;
-            var tmtEng1 = TextBin.Parse(crypto.Decrypt(map1[Aot3Crypto.HashPath("./asset/bulk/text_data/ENG/TitleMenuText.bin")].RawData));
-            if (tmtEng1.Entries.Count <= 51 || tmtEng1.Entries[51].Text != "Русский")
-                throw new IOException("Проверка на диске не прошла: data1.arc не содержит «Русский» (возможно, антивирус заблокировал запись).");
+        private static void CopyFileAtomic(string source, string target, string tempDir)
+        {
+            string tmp = Path.Combine(tempDir, Path.GetFileName(target) + ".ru_tmp");
+            using (var src = File.OpenRead(source))
+            using (var dst = File.Create(tmp))
+            {
+                src.CopyTo(dst);
+                dst.Flush(true);
+            }
+            ReplaceFile(tmp, target);
+        }
 
-            // Re-read data4.arc ENG TitleMenuText[51] (slot 12) and FRA TitleMenuText[51] (slot 20)
-            var d4 = ReadArc(data4Path);
-            var tmtEng4 = TextBin.Parse(crypto.Decrypt(d4[12].RawData));
-            var tmtFra4 = TextBin.Parse(crypto.Decrypt(d4[20].RawData));
-            if (tmtEng4.Entries.Count <= 51 || tmtEng4.Entries[51].Text != "Русский" ||
-                tmtFra4.Entries.Count <= 57 || tmtFra4.Entries[57].Text != "Продолжить")
-                throw new IOException("Проверка на диске не прошла: data4.arc не содержит переведённого меню (возможно, антивирус заблокировал запись).");
+        private static void RemoveStrayFiles(string archiveDir)
+        {
+            foreach (var path in Directory.GetFiles(archiveDir))
+            {
+                string name = Path.GetFileName(path);
+                if (!name.EndsWith(".ru_tmp", StringComparison.OrdinalIgnoreCase) &&
+                    !name.Equals("data1.arc.bak", StringComparison.OrdinalIgnoreCase) &&
+                    !name.Equals("data4.arc.bak", StringComparison.OrdinalIgnoreCase)) continue;
+                ClearReadOnly(path);
+                File.Delete(path);
+            }
+        }
+
+        private static void WarnAboutForeignArchives(string archiveDir, Action<string> info)
+        {
+            foreach (var path in Directory.GetFiles(archiveDir))
+            {
+                if (path.EndsWith(".arc", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    using (var fs = File.OpenRead(path))
+                    using (var br = new BinaryReader(fs))
+                        if (fs.Length >= 4 && br.ReadUInt32() == ArcMagic)
+                            info("ВНИМАНИЕ: в asset\\archive\\ найден посторонний архив '" + Path.GetFileName(path) +
+                                 "' — движок может загрузить его поверх перевода!");
+                }
+                catch (IOException) { }
+            }
+        }
+
+        private static List<ArchivePlan> PlanUninstall(string gameDir, List<KeyValuePair<string, string>> state, Action<string> info)
+        {
+            string archiveDir = GetArchiveDir(gameDir);
+            var names = new List<string> { "data1.arc", "data4.arc" };
+            if (Directory.Exists(GetBackupDir(gameDir)))
+                foreach (var bak in Directory.GetFiles(GetBackupDir(gameDir), "*.arc.bak"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(bak);
+                    if (!names.Contains(name.ToLowerInvariant())) names.Add(name);
+                }
+
+            var plans = new List<ArchivePlan>();
+            Aot3Crypto crypto = null;
+            HashSet<ulong> patched = null;
+            foreach (var name in names)
+            {
+                string target = Path.Combine(archiveDir, name);
+                string backup = FindBackup(gameDir, name);
+                ArchivePlan plan;
+                if (!File.Exists(target)) // an extra archive that the update removed
+                    plan = new ArchivePlan { Name = name, ExistingBackup = backup, CurrentIsOriginal = true };
+                else if (backup != null && IsWrittenByUs(target, state) && IsWrittenByUs(backup, state))
+                    plan = new ArchivePlan { Name = name, TargetPath = target, ExistingBackup = backup };
+                else
+                {
+                    if (crypto == null)
+                    {
+                        var data1 = ReadArc(Path.Combine(archiveDir, "data1.arc"));
+                        crypto = CreateCrypto(gameDir, data1, info);
+                        patched = PatchedHashes(DiscoverTables(MapByHash(data1), crypto));
+                    }
+                    var current = ReadArc(target);
+                    bool looksPatched = false;
+                    Func<int, ulong, bool> isPatchedEntry = (i, h) => patched.Contains(h);
+                    if (name == "data4.arc")
+                    {
+                        isPatchedEntry = (i, h) => IsData4EntryPatched(i);
+                        if (IsData4LayoutKnown(current, crypto))
+                            for (int lang = 0; lang < 9; lang++)
+                                looksPatched |= HasRussianLabel(current[lang * 8 + 4], crypto);
+                    }
+                    else looksPatched = LooksPatched(MapByHash(current), crypto);
+                    plan = ResolveOriginal(gameDir, name, current, looksPatched, isPatchedEntry, state, m => { });
+                }
+
+                if (!plan.CurrentIsOriginal && plan.ExistingBackup == null)
+                    throw new InvalidDataException("Нет резервной копии " + name + ".");
+                plans.Add(plan);
+            }
+            return plans;
         }
 
         public static void Uninstall(string gameDir, Action<int> reportProgress, Action<string> log)
@@ -1012,47 +1345,58 @@ namespace Aot3RuInstaller
             if (IsGameRunning())
                 throw new InvalidOperationException("Игра AOT3 сейчас запущена! Пожалуйста, закройте игру перед удалением.");
 
-            string archiveDir = Path.Combine(gameDir, @"asset\archive");
-            string data1Path = Path.Combine(archiveDir, "data1.arc");
-            string data4Path = Path.Combine(archiveDir, "data4.arc");
+            Action<int> prog = p => { if (reportProgress != null) reportProgress(p); };
+            Action<string> info = m => { if (log != null) log(m); };
             string bakDir = GetBackupDir(gameDir);
+            string archiveDir = GetArchiveDir(gameDir);
+            var state = LoadState(gameDir);
 
-            string bak1Path = File.Exists(Path.Combine(bakDir, "data1.arc.bak"))
-                ? Path.Combine(bakDir, "data1.arc.bak")
-                : (data1Path + ".bak");
-            string bak4Path = File.Exists(Path.Combine(bakDir, "data4.arc.bak"))
-                ? Path.Combine(bakDir, "data4.arc.bak")
-                : (data4Path + ".bak");
+            if (!HasBackup(gameDir))
+                throw new FileNotFoundException("Файлы резервных копий (.bak) не найдены. Восстановите оригинальные файлы: " + VerifyInSteam + ".");
 
-            if (!File.Exists(bak1Path) || !File.Exists(bak4Path))
-                throw new FileNotFoundException("Файлы резервных копий (.bak) не найдены. Восстановите оригинальные файлы через «Проверить целостность файлов» в Steam.");
-
-            if (reportProgress != null) reportProgress(20);
-            if (log != null) log("Восстановление оригинального data1.arc...");
-            ClearReadOnly(data1Path);
-            File.Copy(bak1Path, data1Path, true);
-
-            if (reportProgress != null) reportProgress(60);
-            if (log != null) log("Восстановление оригинального data4.arc...");
-            ClearReadOnly(data4Path);
-            File.Copy(bak4Path, data4Path, true);
-
-            if (reportProgress != null) reportProgress(80);
-            Aot3FontPatcher.UninstallFontFix(gameDir, bakDir, log);
-
-            ClearReadOnly(bak1Path);
-            ClearReadOnly(bak4Path);
-            File.Delete(bak1Path);
-            File.Delete(bak4Path);
+            // Decide everything first: a backup may only replace a file we patched, never a newer original.
+            prog(10);
+            List<ArchivePlan> plans;
             try
             {
-                if (Directory.Exists(bakDir) && Directory.GetFileSystemEntries(bakDir).Length == 0)
-                    Directory.Delete(bakDir);
+                plans = PlanUninstall(gameDir, state, info);
+                Aot3FontPatcher.EnsureCanUninstall(gameDir, bakDir);
             }
-            catch { }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidDataException(ex.Message + "\n\nФайлы не изменены. Вернуть оригинал можно и без установщика: " +
+                    VerifyInSteam + ".", ex);
+            }
 
-            if (reportProgress != null) reportProgress(100);
-            if (log != null) log("Готово! Оригинальные файлы игры и шрифты полностью восстановлены.");
+            prog(40);
+            foreach (var p in plans)
+            {
+                if (p.CurrentIsOriginal)
+                {
+                    info(p.Name + ": уже оригинальный файл игры, оставлен как есть.");
+                    continue;
+                }
+                info("Восстановление оригинального " + p.Name + "...");
+                CopyFileAtomic(p.ExistingBackup, p.TargetPath, bakDir);
+            }
+
+            prog(80);
+            Aot3FontPatcher.UninstallFontFix(gameDir, bakDir, log);
+
+            foreach (var p in plans)
+                if (p.ExistingBackup != null)
+                {
+                    ClearReadOnly(p.ExistingBackup);
+                    File.Delete(p.ExistingBackup);
+                }
+            RemoveStrayFiles(archiveDir);
+            string statePath = Path.Combine(bakDir, StateFileName);
+            if (File.Exists(statePath)) File.Delete(statePath);
+            if (Directory.Exists(bakDir) && Directory.GetFileSystemEntries(bakDir).Length == 0)
+                Directory.Delete(bakDir);
+
+            prog(100);
+            info("Готово! Оригинальные файлы игры и шрифты полностью восстановлены.");
         }
     }
 }
