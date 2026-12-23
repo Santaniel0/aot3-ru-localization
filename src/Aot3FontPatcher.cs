@@ -413,8 +413,9 @@ namespace Aot3RuInstaller
             string rdbBakPath = Path.Combine(bakDir, "root.rdb.bak");
             bool bakCreated = false;
 
-            string rdbSourcePath = File.Exists(rdbBakPath) ? rdbBakPath : rdbPath;
-            byte[] rdb = File.ReadAllBytes(rdbSourcePath);
+            // Always start from the LIVE root.rdb: other mods register their own files there, and a game
+            // update may have replaced it. Only the font record is changed below.
+            byte[] rdb = File.ReadAllBytes(rdbPath);
             var entry = FindRdbEntry(rdb, WesternG1nFileKtid, G1nTypeInfoKtid);
 
             if (!entry.HasFdataLocation)
@@ -433,17 +434,16 @@ namespace Aot3RuInstaller
             if (cropped < 130)
                 throw new InvalidOperationException("Ожидалось исправление >= 130 глифов кириллицы, исправлено: " + cropped);
 
-            if (!File.Exists(rdbBakPath))
+            if (entry.Flags != FlagExternalUncompressed)
             {
-                if (entry.Flags == FlagExternalUncompressed)
-                    info("Внимание: root.rdb уже содержит флаг внешнего шрифта без бэкапа — обновляю файл шрифта.");
-                else
-                {
-                    info("Создание резервной копии root.rdb.bak...");
-                    File.Copy(rdbPath, rdbBakPath, false);
-                    bakCreated = true;
-                }
+                // The font record is original here, so this is the right moment for a (fresh) backup.
+                info("Создание резервной копии root.rdb.bak...");
+                ClearReadOnly(rdbBakPath);
+                File.Copy(rdbPath, rdbBakPath, true);
+                bakCreated = true;
             }
+            else if (!File.Exists(rdbBakPath))
+                info("Внимание: root.rdb уже содержит флаг внешнего шрифта без бэкапа — обновляю файл шрифта.");
 
             string extFilePath = GetExternalFontPath(gameDir);
             info("Запись исправленного шрифта: asset\\fdata\\release\\data\\e9\\0x741774e9.file...");
@@ -511,16 +511,30 @@ namespace Aot3RuInstaller
             string rdbBakPath = Path.Combine(bakDir, "root.rdb.bak");
             string extFilePath = GetExternalFontPath(gameDir);
 
+            if (!File.Exists(rdbPath)) return;
+            byte[] rdb = File.ReadAllBytes(rdbPath);
+            var entry = FindRdbEntry(rdb, WesternG1nFileKtid, G1nTypeInfoKtid);
+            bool fontIsExternal = entry.Flags == FlagExternalUncompressed;
+
             if (File.Exists(rdbBakPath))
             {
-                info("Восстановление оригинального root.rdb...");
-                ClearReadOnly(rdbPath);
-                File.Copy(rdbBakPath, rdbPath, true);
+                byte[] bak = File.ReadAllBytes(rdbBakPath);
+                var orig = FindRdbEntry(bak, WesternG1nFileKtid, G1nTypeInfoKtid);
+                if (fontIsExternal && orig.Flags != FlagExternalUncompressed)
+                {
+                    // Put back only the font record, so records of other mods stay in place.
+                    info("Восстановление записи шрифта в root.rdb...");
+                    Buffer.BlockCopy(bak, (int)orig.Offset + 0x18, rdb, (int)entry.Offset + 0x18, 8);
+                    Buffer.BlockCopy(bak, (int)orig.Offset + 0x2C, rdb, (int)entry.Offset + 0x2C, 4);
+                    WriteBytesAtomic(rdbPath, bakDir, rdb);
+                    fontIsExternal = false;
+                }
                 ClearReadOnly(rdbBakPath);
                 File.Delete(rdbBakPath);
             }
 
-            if (File.Exists(extFilePath))
+            // Never delete the font file while root.rdb still points to it.
+            if (!fontIsExternal && File.Exists(extFilePath))
             {
                 info("Удаление внешнего файла шрифта data\\e9\\0x741774e9.file...");
                 ClearReadOnly(extFilePath);

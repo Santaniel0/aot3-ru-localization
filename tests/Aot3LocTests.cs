@@ -94,22 +94,39 @@ namespace Aot3LocTests
         public byte[] Iv;
         public byte[] Tail;
 
-        public Crypto(string exePath)
+        // {key, iv, tail} offsets per AOT3.exe build, newest first
+        static readonly int[][] KnownOffsets = {
+            new[] { 0x3F2B564, 0x362EA60, 0x362E710 },
+            new[] { 0x3F2B3F4, 0x362E660, 0x362E310 }
+        };
+
+        public static Crypto Open(string exePath, byte[] sample)
         {
             byte[] exe = File.ReadAllBytes(exePath);
+            foreach (var o in KnownOffsets)
+            {
+                var c = new Crypto(exe, o[0], o[1], o[2]);
+                try { TextBin.Parse(c.Decrypt(sample)); return c; }
+                catch (Exception) { }
+            }
+            throw new Exception("Unknown AOT3.exe build: add its offsets to KnownOffsets");
+        }
+
+        Crypto(byte[] exe, int keyOff, int ivOff, int tailOff)
+        {
             Key = new byte[32];
             for (int w = 0; w < 8; w++)
             {
-                int o = 0x3F2B3F4 + w * 4;
+                int o = keyOff + w * 4;
                 Key[w * 4 + 0] = exe[o + 3];
                 Key[w * 4 + 1] = exe[o + 2];
                 Key[w * 4 + 2] = exe[o + 1];
                 Key[w * 4 + 3] = exe[o + 0];
             }
             Iv = new byte[16];
-            Buffer.BlockCopy(exe, 0x362E660, Iv, 0, 16);
+            Buffer.BlockCopy(exe, ivOff, Iv, 0, 16);
             Tail = new byte[304];
-            Buffer.BlockCopy(exe, 0x362E310, Tail, 0, 304);
+            Buffer.BlockCopy(exe, tailOff, Tail, 0, 304);
         }
 
         public byte[] Decrypt(byte[] data)
@@ -392,11 +409,11 @@ namespace Aot3LocTests
                     throw new FileNotFoundException("Required file not found: " + p);
             }
 
-            _crypto = new Crypto(exePath);
             _instData1 = ReadArc(instData1Path);
             _instData4 = ReadArc(instData4Path);
             _bakData1 = ReadArc(bakData1Path);
             _bakData4 = ReadArc(bakData4Path);
+            _crypto = Crypto.Open(exePath, _bakData1.Map[Crypto.HashPath("./asset/bulk/text_data/ENG/TitleMenuText.bin")].RawData);
             _tables = DiscoverTables(_bakData1.Map, _crypto);
         }
 
