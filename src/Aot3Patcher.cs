@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace Aot3RuInstaller
@@ -105,56 +106,134 @@ namespace Aot3RuInstaller
 
     public sealed class Aot3Crypto
     {
-        private const int KeyOffset = 0x3F2B3F4;
-        private const int IvOffset = 0x362E660;
-        private const int TailOffset = 0x362E310;
+        // Known {key, iv, tail} file offsets per AOT3.exe build. A game update moves them, so a build
+        // that is not listed here is handled by ScanOffsets().
+        private static readonly int[][] KnownOffsets = {
+            new[] { 0x3F2B564, 0x362EA60, 0x362E710 }, // Steam build 27459774 (2026-12-22)
+            new[] { 0x3F2B3F4, 0x362E660, 0x362E310 }  // release build (2026-12-07)
+        };
+        private const int TailBeforeIv = 0x350;
+        private const int TailSize = 304;
 
         public readonly byte[] Key;
         public readonly byte[] Iv;
         public readonly byte[] Tail;
 
-        public Aot3Crypto(string exePath)
+        private Aot3Crypto(byte[] exe, int keyOff, int ivOff, int tailOff)
         {
-            var fi = new FileInfo(exePath);
-            if (!fi.Exists)
-                throw new FileNotFoundException("Файл AOT3.exe не найден.", exePath);
-            if (fi.Length < KeyOffset + 32)
-                throw new InvalidDataException("Файл AOT3.exe повреждён или имеет неподдерживаемый размер.");
-
-            Key = new byte[32];
+            Key = ReadKey(exe, keyOff);
             Iv = new byte[16];
-            Tail = new byte[304];
-
-            using (var fs = File.OpenRead(exePath))
-            {
-                byte[] rawKey = new byte[32];
-                fs.Position = KeyOffset;
-                ReadExact(fs, rawKey, 32);
-                for (int w = 0; w < 8; w++)
-                {
-                    Key[w * 4 + 0] = rawKey[w * 4 + 3];
-                    Key[w * 4 + 1] = rawKey[w * 4 + 2];
-                    Key[w * 4 + 2] = rawKey[w * 4 + 1];
-                    Key[w * 4 + 3] = rawKey[w * 4 + 0];
-                }
-
-                fs.Position = IvOffset;
-                ReadExact(fs, Iv, 16);
-
-                fs.Position = TailOffset;
-                ReadExact(fs, Tail, 304);
-            }
+            Tail = new byte[TailSize];
+            Buffer.BlockCopy(exe, ivOff, Iv, 0, 16);
+            Buffer.BlockCopy(exe, tailOff, Tail, 0, TailSize);
         }
 
-        private static void ReadExact(Stream s, byte[] buf, int count)
+        /// <summary>
+        /// Reads the parameters from AOT3.exe and proves them on encrypted text tables taken from the
+        /// user's own data1.arc, so a wrong offset can never reach the write stage.
+        /// </summary>
+        public static Aot3Crypto Open(string exePath, IList<byte[]> samples)
         {
-            int off = 0;
-            while (off < count)
+            if (!File.Exists(exePath))
+                throw new FileNotFoundException("Файл AOT3.exe не найден.", exePath);
+            if (samples == null || samples.Count == 0)
+                throw new InvalidDataException("В data1.arc не найдены таблицы меню для проверки расшифровки.");
+
+            byte[] exe = File.ReadAllBytes(exePath);
+            foreach (var o in KnownOffsets)
             {
-                int r = s.Read(buf, off, count - off);
-                if (r <= 0) throw new EndOfStreamException("Unexpected EOF while reading AOT3.exe.");
-                off += r;
+                var c = TryCreate(exe, o[0], o[1], o[2], samples);
+                if (c != null) return c;
             }
+
+            var scanned = ScanOffsets(exe, samples);
+            if (scanned != null) return scanned;
+            throw new InvalidDataException("Не удалось найти параметры текста в AOT3.exe: эта версия игры пока не поддерживается. Файлы игры не изменены.");
+        }
+
+        private static byte[] ReadKey(byte[] exe, int off)
+        {
+            var key = new byte[32];
+            for (int w = 0; w < 8; w++)
+                for (int b = 0; b < 4; b++)
+                    key[w * 4 + b] = exe[off + w * 4 + 3 - b];
+            return key;
+        }
+
+        private static Aot3Crypto TryCreate(byte[] exe, int keyOff, int ivOff, int tailOff, IList<byte[]> samples)
+        {
+            if (tailOff < 0 || keyOff + 32 > exe.Length || ivOff + 16 > exe.Length || tailOff + TailSize > exe.Length)
+                return null;
+            var c = new Aot3Crypto(exe, keyOff, ivOff, tailOff);
+            var strict = new UTF8Encoding(false, true);
+            try
+            {
+                foreach (var s in samples)
+                {
+                    byte[] plain = c.Decrypt(s);
+                    var tb = TextBin.Parse(plain);
+                    int tableEnd = 16 + tb.Entries.Count * 20;
+                    if (tb.Entries.Count == 0 || plain[plain.Length - 1] != 0) return null;
+                    strict.GetString(plain, tableEnd, plain.Length - tableEnd); // throws on a wrong tail table
+                }
+                return c;
+            }
+            catch (InvalidDataException) { return null; }
+            catch (ArgumentException) { return null; }
+        }
+
+        private static Aot3Crypto ScanOffsets(byte[] exe, IList<byte[]> samples)
+        {
+            byte[] ct = samples[0];
+            if (ct.Length < 64) return null;
+            int center = KnownOffsets[0][0];
+            foreach (int radius in new[] { 0x20000, 0x200000 })
+            {
+                int lo = Math.Max(0, center - radius) & ~3;
+                int hi = Math.Min(exe.Length - 32, center + radius);
+                if (hi <= lo) continue;
+
+                var hits = new List<int>();
+                Parallel.For(0, (hi - lo) / 4,
+                    () => new AesCryptoServiceProvider { KeySize = 256, Mode = CipherMode.ECB, Padding = PaddingMode.None },
+                    (i, state, aes) =>
+                    {
+                        int off = lo + i * 4;
+                        byte[] p = new byte[32];
+                        aes.Key = ReadKey(exe, off);
+                        using (var dec = aes.CreateDecryptor()) dec.TransformBlock(ct, 16, 32, p, 0);
+                        for (int j = 0; j < 32; j++) p[j] ^= ct[j];
+                        // First two TextBin rows: their string offsets must describe a sane table.
+                        int r0 = BitConverter.ToInt32(p, 4), r1 = BitConverter.ToInt32(p, 24);
+                        if (r0 > 0 && r0 < ct.Length && (r0 + 4) % 20 == 0 && r1 > r0 - 20 && r1 < ct.Length)
+                            lock (hits) hits.Add(off);
+                        return aes;
+                    },
+                    aes => aes.Dispose());
+
+                hits.Sort();
+                foreach (int keyOff in hits)
+                {
+                    byte[] p = new byte[32];
+                    using (var aes = new AesCryptoServiceProvider { KeySize = 256, Mode = CipherMode.ECB, Padding = PaddingMode.None, Key = ReadKey(exe, keyOff) })
+                    using (var dec = aes.CreateDecryptor()) dec.TransformBlock(ct, 0, 32, p, 0);
+                    int count = ((BitConverter.ToInt32(p, 20) ^ BitConverter.ToInt32(ct, 4)) + 4) / 20;
+                    byte[] iv = new byte[8];
+                    Buffer.BlockCopy(BitConverter.GetBytes(count), 0, iv, 0, 4);
+                    Buffer.BlockCopy(BitConverter.GetBytes(ct.Length - 16 - count * 20), 0, iv, 4, 4);
+                    for (int j = 0; j < 8; j++) iv[j] ^= p[j];
+
+                    for (int i = TailBeforeIv; i + 16 <= exe.Length; i++)
+                    {
+                        int j = 0;
+                        while (j < 8 && exe[i + j] == iv[j]) j++;
+                        if (j < 8) continue;
+                        var c = TryCreate(exe, keyOff, i, i - TailBeforeIv, samples);
+                        if (c != null) return c;
+                    }
+                }
+            }
+            return null;
         }
 
         public byte[] Decrypt(byte[] data)
@@ -257,7 +336,7 @@ namespace Aot3RuInstaller
 
     public static class Aot3Patcher
     {
-        public const string AppVersion = "1.1.0";
+        public const string AppVersion = "1.1.1";
         private const string BackupFolderName = ".aot3-ru-backup";
         private const string EmbeddedZipResource = "ru_translations.zip";
 
@@ -687,6 +766,89 @@ namespace Aot3RuInstaller
             return Encoding.UTF8.GetString(b, off, e - off);
         }
 
+        private static Dictionary<ulong, ArcEntry> ToMap(List<ArcEntry> entries)
+        {
+            var map = new Dictionary<ulong, ArcEntry>(entries.Count);
+            foreach (var e in entries) map[e.Hash] = e;
+            return map;
+        }
+
+        public static Aot3Crypto OpenCrypto(string exePath, string data1Path)
+        {
+            var map = ToMap(ReadArc(data1Path));
+            var samples = new List<byte[]>();
+            foreach (var lg in AllLangs)
+            {
+                ArcEntry ae;
+                if (map.TryGetValue(Aot3Crypto.HashPath("./asset/bulk/text_data/" + lg + "/TitleMenuText.bin"), out ae))
+                    samples.Add(ae.RawData);
+            }
+            return Aot3Crypto.Open(exePath, samples);
+        }
+
+        private static bool HasRussianLabel(byte[] raw, Aot3Crypto crypto)
+        {
+            var tb = TextBin.Parse(crypto.Decrypt(raw));
+            return tb.Entries.Count > 51 && tb.Entries[51].Text == "Русский";
+        }
+
+        private static bool IsData1Patched(string path, Aot3Crypto crypto)
+        {
+            ArcEntry ae;
+            return ToMap(ReadArc(path)).TryGetValue(Aot3Crypto.HashPath("./asset/bulk/text_data/ENG/TitleMenuText.bin"), out ae)
+                && HasRussianLabel(ae.RawData, crypto);
+        }
+
+        private static bool IsData4Patched(string path, Aot3Crypto crypto)
+        {
+            var entries = ReadArc(path);
+            if (entries.Count != 72)
+                throw new InvalidDataException("Неожиданное число записей в data4.arc: " + entries.Count);
+            return HasRussianLabel(entries[12].RawData, crypto);
+        }
+
+        private static bool FilesEqual(string a, string b)
+        {
+            if (new FileInfo(a).Length != new FileInfo(b).Length) return false;
+            using (var sha = SHA256.Create())
+            using (var fa = File.OpenRead(a))
+            using (var fb = File.OpenRead(b))
+                return Convert.ToBase64String(sha.ComputeHash(fa)) == Convert.ToBase64String(sha.ComputeHash(fb));
+        }
+
+        /// <summary>
+        /// Makes the .bak hold the originals of the CURRENT game version and returns the clean source to patch.
+        /// An unpatched live archive is an original (first install, or Steam replaced it during an update), so a
+        /// different .bak is outdated: it is kept as .old.bak and never used as a source.
+        /// </summary>
+        private static string PrepareCleanSource(string livePath, string bakPath, bool livePatched, PatchResult result, Action<string> info)
+        {
+            string name = Path.GetFileName(livePath);
+            if (livePatched)
+            {
+                if (File.Exists(bakPath)) { result.UsedExistingBackup = true; return bakPath; }
+                info("Внимание: " + name + " уже переведён, но бэкапа нет — обновляю поверх текущего архива.");
+                return livePath;
+            }
+            if (File.Exists(bakPath) && FilesEqual(livePath, bakPath)) { result.UsedExistingBackup = true; return bakPath; }
+
+            string tmp = bakPath + ".ru_tmp";
+            File.Copy(livePath, tmp, true);
+            ClearReadOnly(tmp);
+            if (File.Exists(bakPath))
+            {
+                info("Игра обновилась: бэкап " + name + " устарел, создаю новый (старый сохранён как .old.bak)...");
+                string old = Path.Combine(Path.GetDirectoryName(bakPath), name + ".old.bak");
+                ClearReadOnly(bakPath);
+                if (File.Exists(old)) { ClearReadOnly(old); File.Delete(old); }
+                File.Move(bakPath, old);
+            }
+            else info("Создание резервной копии " + name + "...");
+            File.Move(tmp, bakPath);
+            result.BackupCreated = true;
+            return bakPath;
+        }
+
         private static List<Tuple<string, string, string>> DiscoverTables(Dictionary<ulong, ArcEntry> map, Aot3Crypto crypto)
         {
             var result = new List<Tuple<string, string, string>>();
@@ -776,7 +938,7 @@ namespace Aot3RuInstaller
 
             prog(5);
             info("Чтение параметров шифрования из AOT3.exe...");
-            var crypto = new Aot3Crypto(exePath);
+            var crypto = OpenCrypto(exePath, data1Path);
 
             prog(10);
             var translations = LoadTranslations(externalTranslationsDir, info);
@@ -787,52 +949,19 @@ namespace Aot3RuInstaller
 
             // Verify decryption works BEFORE creating backups or touching any files
             prog(15);
-            string src1 = File.Exists(bak1Path) ? bak1Path : data1Path;
-            string src4 = File.Exists(bak4Path) ? bak4Path : data4Path;
+            bool patched1 = IsData1Patched(data1Path, crypto);
+            bool patched4 = IsData4Patched(data4Path, crypto);
+            DiscoverTables(ToMap(ReadArc(data1Path)), crypto);
+
+            prog(25);
+            string src1 = PrepareCleanSource(data1Path, bak1Path, patched1, result, info);
+            string src4 = PrepareCleanSource(data4Path, bak4Path, patched4, result, info);
 
             info("Чтение " + Path.GetFileName(src1) + "...");
             var entries1 = ReadArc(src1);
-            var map1 = new Dictionary<ulong, ArcEntry>(entries1.Count);
-            foreach (var e in entries1) map1[e.Hash] = e;
-
+            var map1 = ToMap(entries1);
             var tables = DiscoverTables(map1, crypto);
             info("Проверено таблиц в data1.arc: " + tables.Count);
-
-            // Create pristine backups if they do not exist yet
-            prog(25);
-            if (!File.Exists(bak1Path) && !File.Exists(bak4Path))
-            {
-                // Check if current data1 is already patched without a backup
-                bool alreadyPatched = false;
-                ArcEntry tmt;
-                if (map1.TryGetValue(Aot3Crypto.HashPath("./asset/bulk/text_data/ENG/TitleMenuText.bin"), out tmt))
-                {
-                    var tbCheck = TextBin.Parse(crypto.Decrypt(tmt.RawData));
-                    if (tbCheck.Entries.Count > 51 && tbCheck.Entries[51].Text == "Русский")
-                        alreadyPatched = true;
-                }
-
-                if (alreadyPatched)
-                {
-                    info("Внимание: русификатор уже был установлен без бэкапа — обновляю поверх текущих архивов.");
-                }
-                else
-                {
-                    info("Создание резервных копий в папке " + BackupFolderName + "...");
-                    File.Copy(data1Path, bak1Path, false);
-                    File.Copy(data4Path, bak4Path, false);
-                    result.BackupCreated = true;
-                }
-            }
-            else if (File.Exists(bak1Path) && File.Exists(bak4Path))
-            {
-                info("Используются существующие резервные копии (.bak) для чистой установки.");
-                result.UsedExistingBackup = true;
-            }
-            else
-            {
-                throw new InvalidOperationException("Найден только один из файлов бэкапа (.bak). Проверьте целостность файлов игры в Steam.");
-            }
 
             // Patch data1.arc
             prog(35);
@@ -1028,14 +1157,25 @@ namespace Aot3RuInstaller
                 throw new FileNotFoundException("Файлы резервных копий (.bak) не найдены. Восстановите оригинальные файлы через «Проверить целостность файлов» в Steam.");
 
             if (reportProgress != null) reportProgress(20);
-            if (log != null) log("Восстановление оригинального data1.arc...");
-            ClearReadOnly(data1Path);
-            File.Copy(bak1Path, data1Path, true);
+            var crypto = OpenCrypto(Path.Combine(gameDir, "AOT3.exe"), data1Path);
+            bool restore1 = IsData1Patched(data1Path, crypto);
+            bool restore4 = IsData4Patched(data4Path, crypto);
+            if (restore1)
+            {
+                if (log != null) log("Восстановление оригинального data1.arc...");
+                ClearReadOnly(data1Path);
+                File.Copy(bak1Path, data1Path, true);
+            }
+            else if (log != null) log("data1.arc уже оригинальный (игра обновилась) — не изменяю.");
 
             if (reportProgress != null) reportProgress(60);
-            if (log != null) log("Восстановление оригинального data4.arc...");
-            ClearReadOnly(data4Path);
-            File.Copy(bak4Path, data4Path, true);
+            if (restore4)
+            {
+                if (log != null) log("Восстановление оригинального data4.arc...");
+                ClearReadOnly(data4Path);
+                File.Copy(bak4Path, data4Path, true);
+            }
+            else if (log != null) log("data4.arc уже оригинальный (игра обновилась) — не изменяю.");
 
             if (reportProgress != null) reportProgress(80);
             Aot3FontPatcher.UninstallFontFix(gameDir, bakDir, log);
